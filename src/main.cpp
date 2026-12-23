@@ -201,7 +201,7 @@ void print_usage() {
         "  --strict-mcp-config        Load only --mcp-config (ignore user/project/zip mcp.json)\n"
         "  --hooks-config <path>      Load explicit hooks.json file (repeatable)\n"
         "  --trust-project            Use this project's .proteus folder for this run (see: proteus trust)\n"
-        "  --disable-tool <name>      Disable a built-in tool such as subagent (repeatable)\n"
+        "  --disable-tool <name>      Disable a tool, also one of a plugin or an MCP server (repeatable)\n"
         "  --no-tools / --no-mcp      Disable tools or skip MCP connection\n"
         "  --no-feedback              Disable post-edit syntax checks, read ledger & result folding\n"
         "  --no-instructions          Disable AGENTS.md / CLAUDE.md discovery\n"
@@ -1137,6 +1137,10 @@ int cmd_serve_mcp(int argc, char** argv) {
         }
     }
 
+    if (const auto there = proteus::check_file("--ca-bundle", ca_override); !there.ok()) {
+        std::fprintf(stderr, "Error: %s\n", there.error->message.c_str());
+        return 2;
+    }
     auto overlay = proteus::OverlayFS::create_default();
     if (auto trust = proteus::apply_project_trust(overlay, trust_opts); !trust.notice.empty()) {
         std::fprintf(stderr, "proteus: %s\n", trust.notice.c_str());
@@ -1874,6 +1878,17 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         return 0;
     }
 
+    // Before anything starts, so that a wrong path costs nothing
+    std::vector<proteus::ImageAttachment> cli_images;
+    for (const auto& path : cli_image_paths) {
+        auto image = proteus::load_image_attachment(path);
+        if (!image.ok()) return output.fail(2, "Error loading --image " + path + ": " + image.error->message);
+        cli_images.push_back(std::move(*image.value));
+    }
+    for (const auto& there : {proteus::check_file("--verify-script", options.verify_script), proteus::check_file("--ca-bundle", ca_override)}) {
+        if (!there.ok()) return output.fail(2, there.error->message);
+    }
+
     // Before anything reads from the overlay: may this project's .proteus folder be used?
     // Only the TUI and --chat can ask. Everything else continues without the folder.
     const std::string subcommand = positional.empty() ? "" : positional[0];
@@ -2312,11 +2327,17 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     request.create = !explicit_session_id.empty();
     request.newest = continue_newest;
     request.scripted = !tui_mode && !chat_mode;
+    const auto check_names = [&](const std::string& session_id) {
+        return proteus::check_tool_names("--disable-tool", named_to_disable, agent.tool_names(session_id));
+    };
+    auto known = check_names(request.id);
+    // The session that --continue finds can have tools of its own.
+    const bool ask_again = !known.ok() && request.newest;
+    if (!known.ok() && !ask_again) return output.fail(2, known.error->message);
     const auto opened = proteus::open_session(agent, store, cfg, request, model_flags);
     if (!opened.ok()) return output.fail(1, opened.error->message);
-    if (const auto known = proteus::check_tool_names("--disable-tool", named_to_disable, agent.tool_names()); !known.ok()) {
-        return output.fail(2, known.error->message);
-    }
+    if (ask_again) known = check_names(agent.session_id());
+    if (!known.ok()) return output.fail(2, known.error->message);
     if (!tui_mode) output.session(agent);
     if (request.scripted && !opened.value->empty()) output.say("warning", "proteus: ", *opened.value);
     if (!agent.messages().empty()) choice = {};  // a saved session goes on with its own provider
@@ -2380,19 +2401,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         tctx.editor = proteus::tui::users_editor();
 
         proteus::tui::TuiApp app(tctx);
-        if (!cli_image_paths.empty()) {
-            std::vector<proteus::ImageAttachment> init_imgs;
-            for (const auto& ip : cli_image_paths) {
-                auto img = proteus::load_image_attachment(ip);
-                if (!img.ok()) {
-                    std::fprintf(stderr, "Error loading --image %s: %s\n",
-                                 ip.c_str(), img.error->message.c_str());
-                    return 2;
-                }
-                init_imgs.push_back(std::move(*img.value));
-            }
-            app.set_initial_images(std::move(init_imgs));
-        }
+        if (!cli_images.empty()) app.set_initial_images(std::move(cli_images));
         if (!initial_prompt.empty()) {
             app.set_initial_prompt(std::move(initial_prompt));
         }
@@ -2503,12 +2512,6 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     }
 
     if (has_print) {
-        std::vector<proteus::ImageAttachment> cli_images;
-        for (const auto& ip : cli_image_paths) {
-            auto img = proteus::load_image_attachment(ip);
-            if (!img.ok()) return output.fail(2, "Error loading --image " + ip + ": " + img.error->message);
-            cli_images.push_back(std::move(*img.value));
-        }
         const auto is_empty = [&] { return proteus::trim(prompt).empty() && cli_images.empty(); };
         if (!is_empty()) {
             auto whole = proteus::read_print_prompt(prompt, proteus::piped_limit(agent));

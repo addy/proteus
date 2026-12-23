@@ -30,7 +30,10 @@ Result<int64_t> read_number(std::string_view option, std::string_view value, int
 Result<std::string> read_choice(std::string_view option, std::string_view value, const Choices& choices);
 
 // The names of tools that somebody wants to have or not to have. The error names the closest of `tools`. Tools of MCP
-// servers begin with "mcp" and are known only once their server runs, so they always pass.
+// servers begin with "mcp__" or "mcp:" and are known only once their server runs, so they always pass.
 Status check_tool_names(std::string_view option, const std::vector<std::string>& names, const std::set<std::string>& tools);
+
+// A file that an option names has to be there. Without a path, there is nothing to check.
+Status check_file(std::string_view option, const std::string& path);
 
 }  // namespace proteus

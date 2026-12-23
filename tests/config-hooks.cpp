@@ -2180,6 +2180,62 @@ TEST(options_name_the_values_that_work) {
     CHECK_CASE(ran.code == 0 && has(ran.out, "Fine.") && has(ran.out, "\"type\":\"") && server.count() == 1, std::to_string(ran.code) + " " + ran.err + ran.out);
 }
 
+// So a mistake costs nothing, and no hook or server has seen a session that never was.
+TEST(options_are_checked_before_anything_starts) {
+    ScriptedServer server(says_fine);
+    const Home home(server.url());
+    const std::string started = home.base + "/started.txt";
+    write_file_str(home.user + "/hooks.json", R"({"hooks":{"SessionStart":[{"command":"echo x > ')" + proteus::native_path(started) + R"('"}]}})");
+    const struct {
+        Args args;
+        std::string says;
+    } cases[] = {
+        {{"--disable-tool", "shel"}, "Did you mean \"shell\"?"},
+        {{"--disable-tool", "mcp_read_resorce"}, "Did you mean \"mcp_read_resource\"?"},
+        {{"--image", "nosuch.png"}, "nosuch.png"},
+        {{"--verify-script", "nosuch.ts"}, "--verify-script: "},
+        {{"--verify-script", "."}, "--verify-script: "},
+        {{"--ca-bundle", "nosuch.pem"}, "--ca-bundle: "},
+    };
+    for (const auto& c : cases) {
+        for (const Args& start : {Args{"--print", "hi"}, Args{"watch", "--every", "1s", "--max-triggers", "1", "--prompt", "hi"}, Args{"--resume", "nosuch", "--print", "hi"}}) {
+            Args args = start;
+            args.insert(args.end(), home.model.begin(), home.model.end());
+            args.insert(args.end(), c.args.begin(), c.args.end());
+            const Ran ran = home.start(args);
+            const std::string what = start[0] + " " + c.args[0] + " " + c.args[1] + ": ";
+            CHECK_CASE(ran.code == 2 && has(ran.err, c.says), what + std::to_string(ran.code) + " " + ran.err);
+            CHECK_CASE(unlink(started.c_str()) != 0, what + "a hook has run");
+            CHECK_CASE(!has(ran.out, "\"session\""), what + ran.out);
+        }
+    }
+    const Ran served = home.start({"serve-mcp", "--ca-bundle", "nosuch.pem"});
+    CHECK_CASE(served.code == 2 && has(served.err, "--ca-bundle: "), "serve-mcp: " + std::to_string(served.code) + " " + served.err);
+    EXPECT_EQ(server.count(), size_t{0});
+
+    // Files that are there, and names of tools that only a server can know
+    write_file_str(home.ws + "/check.ts", "export default () => ({pass: true});\n");
+    const Ran ran = home.run({"--print", "hi", "--verify-script", "check.ts", "--disable-tool", "mcp__files__write", "--disable-tool", "mcp:files:write", "--disable-tool", "mcp_read_resource"});
+    CHECK_CASE(ran.code == 0 && access(started.c_str(), F_OK) == 0, std::to_string(ran.code) + " " + ran.err);
+}
+
+// A saved session can have tools that Proteus only knows once it is open.
+TEST(tools_of_a_session_can_be_disabled) {
+    ScriptedServer server([](const std::string&, const std::string& body) {
+        if (has(body, R"("role":"tool")") || !has(body, "Make it.")) return chat_text("Fine.");
+        return chat_tools({{"c1", "code_exec", R"({"code":"await session.promoteTool({name: 'two', description: 'Two', scope: 'session', code: 'export default () => 2;'}); return 1;"})"}});
+    });
+    const Home home(server.url());
+    Ran ran = home.run({"--yolo", "--print", "Make it."});
+    CHECK_CASE(ran.code == 0, ran.err);
+    ran = home.run({"--print", "hi", "--disable-tool", "two"});
+    CHECK_CASE(ran.code == 2 && has(ran.err, "There is no tool \"two\""), "a new session: " + ran.err);
+    ran = home.run({"--print", "hi", "--continue", "--disable-tool", "two"});
+    CHECK_CASE(ran.code == 0, "the same session: " + std::to_string(ran.code) + " " + ran.err);
+    ran = home.run({"--print", "hi", "--continue", "--disable-tool", "tow"});
+    CHECK_CASE(ran.code == 2 && has(ran.err, "There is no tool \"tow\""), "a wrong name: " + ran.err);
+}
+
 TEST(tools_of_plugins_can_be_disabled) {
     ScriptedServer server(says_fine);
     const Home home(server.url());
@@ -2280,6 +2336,7 @@ TEST(info_shows_what_the_options_change) {
         {{"--yolo"}, {"Approvals: yolo [--yolo]"}},
         {{"--system", "Be brief."}, {"System Prompt:[--system]"}},
     };
+    write_file_str(home.ws + "/v.ts", "");
     for (const auto& c : cases) {
         const std::string info = info_of(home, c.options);
         for (const std::string& line : c.lines) CHECK_CASE(has(info, line), line + "\n--- in ---\n" + info);
