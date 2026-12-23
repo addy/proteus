@@ -1030,6 +1030,7 @@ TEST(everyday_typescript_runs) {
         {"type If<T> = T extends (infer U extends string)[] ? U : T extends () => infer R ? R : never;\ntype M<T> = { readonly [K in keyof T as `get${string & K}`]-?: T[K] };\nreturn 1;", "1"},
         {"type P = [first: string, second?: number, ...rest: Array<Array<number>>]; type Q = typeof globalThis['Math'];\nreturn 1;", "1"},
         {"declare const outside: string;\ndeclare function g(a: number): void;\ndeclare global { interface Window { a: 1 } }\nreturn typeof outside;", "undefined"},
+        {"declare namespace A.B.C { const x: number }\ndeclare namespace D { type T = 1 }\nexport declare namespace E.F { const y: string }\nreturn typeof A;", "undefined"},
         {"import type { Foo } from './foo';\nexport type Bar = Foo;\nexport interface Baz { a: Bar }\nconst x: Baz = { a: 1 };\nreturn x.a;", "1"},
         {"const f = String\ninterface X { a: 1 }\n(1 + 1)\nreturn typeof f;", "function"},
         // Casts
