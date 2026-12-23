@@ -349,7 +349,7 @@ An entry with a list of `"hooks"` is in Claude Code's format, and one file can h
 - **Without effect:** `"once"`, `"statusMessage"`, `suppressOutput`, and what only the screen or the files of Claude Code need, such as `sessionTitle` or `watchPaths`. A hook with `"asyncRewake"` runs in the background, but doesn't wake the model.
 - **Input:** `transcript_path` is empty, and `permission_mode` is `default` or `bypassPermissions`. `prompt_id`, `effort`, `duration_ms` and the lists of tasks are missing.
 
-**On Windows**, these hooks run in bash, because most of them are written for it: in the bash that [`shell`](CONFIGURATION.md#shell-configuration-windows--posix) names, or else in Git Bash or `gash`. If there is none, they run in PowerShell, and then a `PreToolUse` hook that fails refuses the call. With `"shell": "powershell"`, a hook always runs in PowerShell.
+**On Windows**, these hooks run in bash, because most of them are written for it: in the bash that [`shell`](CONFIGURATION.md#shell-configuration-windows--posix) names, or else in Git Bash or `gash`. If there is none, they run in PowerShell, and then a `PreToolUse` hook that fails refuses the call. With `"shell": "powershell"`, a hook always runs in PowerShell. A command that is only a path in quotes needs a `&` in front of it there, as in `& "C:\My Tools\guard.exe"`. Without that, PowerShell starts nothing, so a `PreToolUse` hook refuses the call.
 
 ### When a Hook Fails
 
