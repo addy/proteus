@@ -3,6 +3,7 @@
 #include "core/file_write.hpp"
 #include "core/json_compact.hpp"
 
+#include "js/code_mode.hpp"
 #include "mcp/mcp_client.hpp"
 #include "overlay/overlay.hpp"
 #include "security/path_policy.hpp"
@@ -14,7 +15,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <set>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -214,15 +214,8 @@ static std::string extract_promote_target(const std::string& workspace_dir,
     return scope + ":" + name;
 }
 
-// Every tool that isn't Proteus's own. The plugin itself may be missing, for example on another computer.
-static bool is_plugin_tool(const std::string& tool_name) {
-    static const std::set<std::string> own_tools = [] {
-        std::set<std::string> names = {"tool_search", "update_steps"};
-        for (const ToolSpec& spec : builtin_tool_specs()) names.insert(spec.name);
-        return names;
-    }();
-    return tool_name.find(':') == std::string::npos && tool_name != "verify_pipeline" && !own_tools.contains(tool_name);
-}
+// Every tool with a name that a plugin can use. The plugin itself may be missing, for example on another computer.
+static bool is_plugin_tool(const std::string& tool_name) { return why_name_is_taken(tool_name).empty(); }
 
 static std::string evaluate_replay_permission(const std::string& workspace_dir,
                                               const std::string& tool_name,

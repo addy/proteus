@@ -1070,6 +1070,27 @@ TEST(plugin_tools_and_subagents_are_in_the_audit_log) {
     CHECK_CASE(replayed() == "deny deny allow allow deny", replayed());
 }
 
+// A colon in the name of a tool says nothing, unless Proteus uses what is before it.
+TEST(replay_knows_the_rules_for_plugin_tools_with_a_colon) {
+    using proteus::PermissionEffect;
+    AgentRig rig("proteus_replay_colon", "http://127.0.0.1:1");
+    rig.perms.set_yolo(false);
+    rig.perms.set_non_interactive(true);
+    EXPECT_TRUE(rig.hooks.load_js_plugin_source("mail", "export default (agent) => agent.registerTool({ name: 'mail:send', description: 'Sends', "
+                                                        "inputSchema: { type: 'object' }, execute: () => 'sent' });").ok());
+    rig.perms.add_rule({PermissionEffect::Allow, "mail:send", "plugin", "test"});
+    const auto agent = rig.agent();
+    const auto live = agent->dispatch_tool_governed("mail:send", "{}");
+    CHECK_CASE(live.output == "sent" && live.decision_label == "allow", live.decision_label + " " + live.output);
+    const auto replayed = [&] {
+        const auto replay = proteus::replay_session_policies(rig.store, agent->session_id(), rig.ws, &rig.perms, &rig.hooks);
+        return replay.ok() && replay.value->steps.size() == 1 ? replay.value->steps[0].replayed_decision : "nothing";
+    };
+    EXPECT_EQ(replayed(), std::string("allow"));
+    rig.perms.add_rule({PermissionEffect::Deny, "mail:*", "plugin", "test"});
+    EXPECT_EQ(replayed(), std::string("deny"));
+}
+
 // --- TypeScript and JavaScript ---
 
 TEST(everyday_typescript_runs) {
