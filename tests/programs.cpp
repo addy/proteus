@@ -729,6 +729,48 @@ TEST(stopped_commands_end_with_everything_they_started) {
     }
 }
 
+// A hook has no group of its own, so that it can use the terminal. What it has started ends with it all the same.
+TEST(stopped_hooks_end_with_everything_they_started) {
+    for (const std::string shell : {"bash", "sh", "gash", "cmd", "powershell"}) {
+        if (!has_shell(shell)) continue;
+        for (const bool esc : {true, false}) {
+            const bool two = shell == "bash" || shell == "sh";
+            Beats beats("proteus_stopped_hook");
+            const std::string a = shell_command(shell, {"--beat", beats.path("a")}), b = shell_command(shell, {"--beat", beats.path("b")});
+            proteus::HookEngine hooks;
+            hooks.set_shell(shell);
+            proteus::ShellHookSpec spec;
+            spec.command = two ? b + " & (" + a + "; echo end); echo end" : a + (shell == "cmd" ? " & " : "; ") + "echo end";
+            spec.timeout_ms = esc ? 60000 : 3000;
+            hooks.add_shell_hook(spec);
+            const std::function<bool()> started = [&] { return esc && beats.started("a") && (!two || beats.started("b")); };
+            const auto r = hooks.fire(proteus::HookEvent::PreToolUse, "{}", "write", started);
+            const std::string what = shell + (esc ? ", Esc" : ", the time limit");
+            CHECK_CASE(r.cut_off == esc && (!esc || (beats.started("a") && (!two || beats.started("b")))), what + ": the hook hasn't been stopped");
+            CHECK_CASE(!beats.still_runs("a") && !beats.still_runs("b"), what);
+        }
+    }
+}
+
+// Linux has two ways to find out what a hook has started. Other systems only have the one with ps.
+TEST(programs_know_who_has_started_them) {
+    if (skip_on_windows("there, a job object holds everything that a program starts")) return;
+    proteus::ProgramStart start;
+    start.argv = self({"--print-until", make_temp_dir("proteus_parents") + "/stop"});
+    start.own_group = start.ends_with_us = true;
+    auto child = proteus::start_program(start);
+    EXPECT_TRUE(child.ok());
+    for (const bool ask_ps : {true, false}) {
+        if (ask_ps ? access("/bin/ps", X_OK) != 0 : !file_exists("/proc/self/stat")) continue;
+        const auto all = proteus::programs_and_parents(ask_ps);
+        const std::string what = std::string(ask_ps ? "ps" : "/proc") + " knows " + std::to_string(all.size()) + " programs";
+        CHECK_CASE(std::count(all.begin(), all.end(), std::pair{getpid(), getppid()}) == 1, what + ", but not this one");
+        CHECK_CASE(std::count(all.begin(), all.end(), std::pair{child.value->pid(), getpid()}) == 1, what + ", but not the child");
+    }
+    child.value->kill_all();
+    while (waitpid(child.value->pid(), nullptr, 0) < 0 && errno == EINTR) {}
+}
+
 TEST(killed_tasks_end_with_everything_they_started) {
     for (const char* shell : {"bash", "sh", "gash", "nu", "cmd", "powershell"}) {
         if (!has_shell(shell)) continue;

@@ -1631,7 +1631,7 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
     out_pipe.shut(0);
     err_pipe.shut(0);
     if (!reaped) {
-        started.value->kill_all();
+        started.value->kill_with_children();
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     }
     cleanup_script();
