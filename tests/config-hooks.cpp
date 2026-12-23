@@ -2967,7 +2967,11 @@ TEST(options_are_checked_before_anything_starts) {
     ScriptedServer server(says_fine);
     const Home home(server.url());
     const std::string started = home.base + "/started.txt";
-    write_file_str(home.user + "/hooks.json", R"({"hooks":{"SessionStart":[{"command":"echo x > ')" + proteus::native_path(started) + R"('"}]}})");
+    // With an empty profile, Windows PowerShell looks through all modules for a command such as echo. That can take half a
+    // minute at every start, so the hook uses none there.
+    const std::string path = proteus::native_path(started);
+    const std::string hook = proteus::process_is_windows_host() ? "[IO.File]::WriteAllText('" + path + "', 'x')" : "echo x > '" + path + "'";
+    write_file_str(home.user + "/hooks.json", R"({"hooks":{"SessionStart":[{"timeoutMs":60000,"command":")" + hook + R"("}]}})");
     const struct {
         Args args;
         std::string says;
