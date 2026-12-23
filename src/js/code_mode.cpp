@@ -180,12 +180,8 @@ ToolExecutionResult run_host_call(SandboxState* st, const std::string& tool_name
 
 // Since when the script only waits for MCP servers, or kNever if it also waits for something else.
 int64_t waits_for_servers_since(const SandboxState& st) {
-    int64_t since = ScriptClock::kNever;
-    for (const auto& call : st.active_calls) {
-        const int64_t call_since = call->clock.still_from();
-        if (call_since == ScriptClock::kNever) return ScriptClock::kNever;
-        since = std::min(since, call_since);
-    }
+    int64_t since = st.active_calls.empty() ? ScriptClock::kNever : 0;
+    for (const auto& call : st.active_calls) since = std::max(since, call->clock.still_from());
     return since;
 }
 

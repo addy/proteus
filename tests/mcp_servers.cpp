@@ -1964,8 +1964,11 @@ TEST(scripts_that_do_more_than_wait_have_a_limit) {
     CHECK_CASE(both.output == over && both.ms < kAtOnceMs, both.what());
     EXPECT_TRUE(notes.server.knows_that_nobody_waits());
     // To ask the server again and again isn't waiting.
-    const TimedCall loop = notes.script("for (;;) await mcp.notes.work({ text: '1 200' });", 2000);
+    const std::string again = "for (;;) await mcp.notes.work({ text: '1 200' });";
+    const TimedCall loop = notes.script(again, 2000);
     CHECK_CASE(loop.output == over && loop.ms < kAtOnceMs, loop.what());
+    const TimedCall next_to_it = notes.script("await Promise.all([mcp.notes.wait({}), (async () => { " + again + " })()]);", 2000);
+    CHECK_CASE(next_to_it.output == over && next_to_it.ms < kAtOnceMs, "next to a call that takes long: " + next_to_it.what());
 
     // Tools of the model's own wait on the thread that runs them.
     proteus::CodeModeOptions opts;
