@@ -55,6 +55,14 @@ bool FilePattern::covers(std::string_view folder) const {
     return glob_match(inside_, std::string(folder) + (folder.empty() || folder.ends_with('/') ? "" : "/"));
 }
 
+bool FilePattern::may_match_in(std::string_view folder) const {
+    if (folder.empty()) return !pattern_.starts_with('/') && !(pattern_.size() > 1 && pattern_[1] == ':');
+    if (exact_) return path_within(folder, pattern_);
+    const std::string inside = std::string(folder) + (folder.ends_with('/') ? "" : "/");
+    const std::string_view start = std::string_view(pattern_).substr(0, pattern_.find_first_of("*?"));
+    return start.starts_with(inside) || inside.starts_with(start);
+}
+
 std::vector<std::string> names_of_file(const PermissionRequest& req, const std::string& workspace_dir, PermissionEffect effect) {
     std::vector<std::string> names{req.target};
     if (path_within(req.file.workspace, req.target)) {
@@ -158,13 +166,80 @@ FileRules::Access FileRules::answer(const std::vector<Name>& names, const Permis
     return answer.effect == PermissionEffect::Deny ? Access::Denied : answer.effect == PermissionEffect::Ask ? Access::Ask : Access::Open;
 }
 
-FileRules::Access FileRules::file(std::string_view rel) const {
+FileRules::Access FileRules::file(std::string_view rel, PermissionRule* rule) const {
     if (!any()) return Access::Open;
     const std::vector<Name> found = names(rel);
     if (!any_about(found, false)) return Access::Open;
     PermissionRequest request = folder_;
     request.target = join_path(folder_.target, rel);
-    return answer(found, request, false, nullptr);
+    return answer(found, request, false, rule);
+}
+
+bool FileRules::possible_in(std::string_view rel, PermissionRule* rule) const {
+    if (!any()) return false;
+    std::vector<Name> folders = names(rel);
+    const std::string path = FilePattern::comparable(std::string(rel));
+    for (const Start& start : starts_) {
+        // The folder that this one stands for is further down.
+        if (start.below.size() > path.size() && start.below.starts_with(path.empty() ? path : path + "/")) folders.push_back({start.name, start.real});
+    }
+    for (const ForTool& of : tools_) {
+        for (const std::vector<Rule>* rules : {&of.locked, &of.rules}) {
+            for (const Rule& candidate : *rules) {
+                if (candidate.effect == PermissionEffect::Allow) continue;
+                if (std::none_of(folders.begin(), folders.end(), [&](const Name& name) { return candidate.pattern.may_match_in(name.text); })) continue;
+                if (rule) *rule = candidate;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+FileRules FileRules::in(const std::string& folder) const {
+    if (!any()) return {};
+    FileRules out;
+    out.tools_ = tools_;
+    PermissionRequest request = folder_;
+    request.file = {};
+    request.target = folder;
+    resolve_file_request(request, folder_.file.workspace_as_given);
+    request.file.secret = false;
+    request.file.certain = true;
+    out.start_in(request, workspace_dir_);
+    return out;
+}
+
+PermissionRule FileRules::first() const {
+    for (const ForTool& of : tools_) {
+        for (const std::vector<Rule>* rules : {&of.locked, &of.rules}) {
+            const auto rule = std::find_if(rules->begin(), rules->end(), [](const Rule& r) { return r.effect != PermissionEffect::Allow; });
+            if (rule != rules->end()) return *rule;
+        }
+    }
+    return {};
+}
+
+std::string FileRules::key() const {
+    std::string out;
+    const auto add = [&](const std::string& text) { (out += text) += '\0'; };
+    for (const ForTool& of : tools_) {
+        add(of.tool);
+        for (const std::vector<Rule>* rules : {&of.locked, &of.rules}) {
+            for (const Rule& rule : *rules) {
+                add(permission_effect_name(rule.effect));
+                add(rule.tool_pattern);
+                add(rule.target_pattern);
+                add(rule.scope);
+            }
+            add("");
+        }
+        for (const ApprovalRule& approval : of.approvals) {
+            add(std::to_string(static_cast<int>(approval.kind)));
+            for (const std::string& value : approval.value) add(value);
+        }
+    }
+    return out;
 }
 
 FileRules::Access FileRules::path(const std::string& absolute, PermissionRule* rule) const {

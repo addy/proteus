@@ -19,6 +19,8 @@ public:
     bool matches(std::string_view name) const;
     // Whether it is a pattern such as private/**, and matches everything in this folder.
     bool covers(std::string_view folder) const;
+    // Whether it could match something in this folder, going by how it starts. "" is the folder where relative patterns start.
+    bool may_match_in(std::string_view folder) const;
 
 private:
     std::string pattern_;
@@ -49,16 +51,23 @@ public:
     // False if every file is open. Then there is no need to ask for each of them.
     bool any() const { return !tools_.empty(); }
 
-    // `rel` is the path below the folder.
-    Access file(std::string_view rel) const;
+    // `rel` is the path below the folder. `rule` gets the rule that forbids it or wants a question.
+    Access file(std::string_view rel, PermissionRule* rule = nullptr) const;
     // Open unless the answer is the same for everything in it.
     Access folder(std::string_view rel) const;
+    // False if no rule could close anything in it, so that nobody has to look there. `rule` gets the first one that could.
+    bool possible_in(std::string_view rel, PermissionRule* rule = nullptr) const;
     // For a file or folder anywhere that somebody has named by its absolute path. This looks up where the path leads.
-    // `rule` gets the rule that forbids it or wants a question.
     Access path(const std::string& absolute, PermissionRule* rule = nullptr) const;
 
     // Only what the policy of a packed program says.
     FileRules only_locked() const;
+    // The same rules for the files of another folder.
+    FileRules in(const std::string& folder) const;
+    // One that forbids something or wants a question.
+    PermissionRule first() const;
+    // The same text for the same rules.
+    std::string key() const;
 
 private:
     friend class PermissionEngine;

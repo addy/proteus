@@ -15,6 +15,7 @@
 #include "mcp/mcp_server.hpp"
 #include "overlay/overlay.hpp"
 #include "pack/pack.hpp"
+#include "security/folder_reads.hpp"
 #include "security/permissions.hpp"
 #include "security/project_trust.hpp"
 #include "store/store.hpp"
@@ -29,6 +30,7 @@
 #include <fcntl.h>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -2365,7 +2367,7 @@ TEST(a_hook_cannot_approve_commands_with_secret_files) {
     EXPECT_EQ(decide("cp .env y", "bash", ""), std::string("yolo"));
 }
 
-// Rules for files also count for the commands that name them.
+// Rules for files also count for the commands that name them, or that show them without naming them.
 TEST(a_hook_cannot_approve_commands_with_files_that_have_a_rule) {
     using enum proteus::PermissionEffect;
     const proteus::HookVerdict yes{.allows = true};
@@ -2378,7 +2380,8 @@ TEST(a_hook_cannot_approve_commands_with_files_that_have_a_rule) {
         EXPECT_TRUE(proteus::ensure_dir_recursive(rig.ws + "/private"));
         for (const char* file : {"private/notes.txt", "notes.txt"}) write_file_str(rig.ws + "/" + file, "x");
         for (const auto& [command, approved] : {std::pair{"cat private/notes.txt", false}, {"cp private/notes.txt x", false}, {"cd private; cp notes.txt x", false},
-                                                {"cp notes.txt x", true}, {"npm test", true}}) {
+                                                {"grep -r x . > found", false}, {"cat */notes.txt > found", false}, {"cp notes.txt x", true}, {"npm test", true},
+                                                {"grep -r --exclude-dir=private x . > found", true}}) {
             const std::string what = std::string(proteus::permission_effect_name(effect)) + ", " + command + ": ";
             proteus::PermissionRequest request{"shell", command, "", ""};
             request.shell = {.kind = "bash", .workspace_dir = rig.ws};
@@ -2390,6 +2393,33 @@ TEST(a_hook_cannot_approve_commands_with_files_that_have_a_rule) {
             const auto report = proteus::replay_entries_policies({recorded}, "test", rig.ws, &rig.perms, &rig.hooks);
             EXPECT_TRUE(report.ok() && report.value->steps.size() == 1);
             CHECK_CASE(report.value->steps[0].replayed_decision == (approved ? "allow_hook" : "ask"), what + "the replay says " + report.value->steps[0].replayed_decision);
+        }
+    }
+
+    // Neither the id of a folder in git nor a link hides where a file is.
+    {
+        AgentRig rig("proteus_rule_detours", "");
+        rig.perms.set_yolo(false);
+        rig.perms.set_non_interactive(true);
+        rig.perms.add_rule({Deny, "read", "private/deep/**", "config"});
+        EXPECT_TRUE(proteus::ensure_dir_recursive(rig.ws + "/private/deep") && proteus::ensure_dir_recursive(rig.ws + "/src"));
+        for (const char* file : {"private/deep/notes.txt", "notes.txt"}) write_file_str(rig.ws + "/" + file, "x");
+        for (const std::vector<std::string>& args : std::vector<std::vector<std::string>>{{"init", "-q"}, {"add", "-A"}, {"commit", "-q", "-m", "one"}, {"tag", "folder", "HEAD:private"}}) {
+            proteus::ProgramStart start;
+            start.argv = {"git", "-c", "user.name=t", "-c", "user.email=t@example.com"};
+            start.argv.insert(start.argv.end(), args.begin(), args.end());
+            start.cwd = rig.ws;
+            const auto end = proteus::run_program(std::move(start), 60000, [](std::string_view) {});
+            CHECK_CASE(end.ok() && end.value->exit_code == 0, "git " + args[0]);
+        }
+        EXPECT_TRUE(make_folder_link(rig.ws + "/private", rig.ws + "/src/link"));
+        for (const auto& [command, approved] : {std::pair{"git show folder:deep/notes.txt", false}, {"git grep x folder:deep", false}, {"git show HEAD:notes.txt", true},
+                                                {"grep -R --exclude-dir=private x .", false}, {"grep -r --exclude-dir=private x .", true}}) {
+            proteus::PermissionRequest request{"shell", std::string(command) + " > found", "", ""};
+            request.shell = {.kind = "bash", .workspace_dir = rig.ws};
+            request.shell.looked_up = std::make_shared<proteus::FolderLookups>(30000);  // so that a busy computer changes nothing
+            const auto decision = rig.perms.check(request, &yes);
+            CHECK_CASE(decision.decision_label == (approved ? "allow_hook" : "deny"), std::string(command) + ": " + decision.decision_label);
         }
     }
 

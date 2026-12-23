@@ -94,7 +94,8 @@ public:
         : folder_(std::move(folder)), options_(options), visit_(visit) {}
 
     FileWalkReport run() {
-        look_above();
+        if (options_.everything) names_count_ = false;
+        else look_above();
         (void)walk_folder(folder_, 0, false);
         return report_;
     }
@@ -149,11 +150,12 @@ private:
         };
         const size_t rules_above = rules_.size();
         std::optional<Repository> outer;
-        if (folder != repository_.top && contains(".git")) {
+        const bool by_rules = !options_.everything;
+        if (by_rules && folder != repository_.top && contains(".git")) {
             outer = std::exchange(repository_, Repository{folder, rules_above, std::nullopt});
             only_tracked = false;
         }
-        if (contains(".gitignore") && !add_rules(folder)) {
+        if (by_rules && contains(".gitignore") && !add_rules(folder)) {
             ++report_.unreadable_rules;
             if (options_.require_rules) entries.clear();
         }
@@ -161,7 +163,7 @@ private:
         bool go_on = true;
         for (size_t i = 0; go_on && i < entries.size(); ++i) {
             const Entry& entry = entries[i];
-            if (entry.name == ".git") continue;
+            if (by_rules && entry.name == ".git") continue;
             const std::string path = path_in(folder, entry.name);
             go_on = may_go_on();
             if (go_on && entry.type == DT_DIR) go_on = enter(path, entry, depth, only_tracked);
@@ -181,7 +183,7 @@ private:
             return true;
         }
         if (entry.may_be_junction && is_junction(path)) {
-            ++report_.links;
+            pass_over_link(path);
             return true;
         }
         if (options_.skip && options_.skip(path.substr(start_below(folder_)), true)) return true;
@@ -204,11 +206,16 @@ private:
             return true;
         }
         if (link && !(file && options_.links_to_files)) {
-            ++report_.links;
+            pass_over_link(path);
             return true;
         }
         if (options_.skip && options_.skip(rel, false)) return true;
         return visit_(rel) || end(End::Stopped);
+    }
+
+    void pass_over_link(const std::string& path) {
+        ++report_.links;
+        if (options_.link) options_.link(path.substr(start_below(folder_)));
     }
 
     // Returns false if there is a .gitignore that can't be read.

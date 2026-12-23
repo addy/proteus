@@ -116,6 +116,7 @@ proteus/
 │   │   ├── approval_rules.cpp/hpp # What "always" and "for this session" save
 │   │   ├── delete_guard.cpp/hpp # Refuses recursive deletes of what can't be replaced
 │   │   ├── file_rules.cpp/hpp  # Which files searches leave out because of a rule
+│   │   ├── folder_reads.cpp/hpp # Which files a command shows without naming them, and if one has a rule
 │   │   ├── github_tokens.cpp/hpp # Keeps GitHub and Copilot tokens at GitHub's hosts
 │   │   ├── path_policy.cpp/hpp # Secret files, real paths
 │   │   ├── permissions.cpp/hpp # Rule engine, auto/ask/yolo, env scrub, sandbox

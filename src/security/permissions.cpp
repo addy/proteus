@@ -7,6 +7,7 @@
 #include "js/script_clock.hpp"
 #include "security/delete_guard.hpp"
 #include "security/file_rules.hpp"
+#include "security/folder_reads.hpp"
 #include "security/path_policy.hpp"
 #include "security/project_trust.hpp"
 #include "security/rule_order.hpp"
@@ -696,15 +697,40 @@ PermissionRequest PermissionEngine::complete(const PermissionRequest& asked) con
         if (req.shell.kind.empty()) req.shell.kind = default_shell_;
         if (req.shell.workspace_dir.empty()) req.shell.workspace_dir = workspace;
         // Always the rules of this moment, also if the request has been here before.
-        const auto rules = std::make_shared<const FileRules>(rules_for_command(req));
-        req.shell.closed = nullptr;
-        if (rules->any()) req.shell.closed = [rules](const std::string& path) { return rules->path(path) != FileRules::Access::Open; };
+        look_up_files(req.shell, rules_for_command(req, "read"), rules_for_command(req, "glob"));
+        // Then only locked rules matter, see shows_locked_file().
+        if (mode() == ApprovalMode::Yolo) req.shell.closed_in = nullptr;
     }
     return req;
 }
 
-FileRules PermissionEngine::rules_for_command(const PermissionRequest& req) const {
-    return file_rules("read", req.shell.workspace_dir, false, req.shell.workspace_dir);
+// Lets the checks of a command ask what these rules say about a file. `found` gets the first one that they close.
+void PermissionEngine::look_up_files(ShellContext& shell, FileRules reading, FileRules naming, std::optional<ClosedFile>* found) const {
+    shell.closed = nullptr;
+    shell.closed_in = nullptr;
+    if (!reading.any() && !naming.any()) return;
+    if (!shell.looked_up) shell.looked_up = std::make_shared<FolderLookups>();
+    const auto rules = std::make_shared<const std::pair<FileRules, FileRules>>(std::move(reading), std::move(naming));
+    if (rules->first.any()) {
+        shell.closed = [rules, found](const std::string& path) {
+            PermissionRule rule = rules->first.first();
+            if (!path.empty() && rules->first.path(path, &rule) == FileRules::Access::Open) return false;  // if nobody knows the path, it could be any file
+            if (found && !*found) *found = ClosedFile{path.empty() ? ClosedFile::Why::Unknown : ClosedFile::Why::Found, rule, path};
+            return true;
+        };
+    }
+    // Git runs programs that the settings of a repository name. In the mode ask, nothing of that may start before an answer.
+    const bool may_start_git = mode() != ApprovalMode::Ask;
+    shell.closed_in = [rules, found, may_start_git, lookups = shell.looked_up](FolderRead read) {
+        read.may_ask = read.may_ask && (may_start_git || read.ask.empty() || read.ask[0] != "git");
+        const std::optional<ClosedFile> file = lookups->find(read.content ? rules->first : rules->second, read);
+        if (found && !*found) *found = file;
+        return file.has_value();
+    };
+}
+
+FileRules PermissionEngine::rules_for_command(const PermissionRequest& req, const char* tool) const {
+    return file_rules(tool, req.shell.workspace_dir, false, req.shell.workspace_dir);
 }
 
 bool PermissionEngine::only_reads(const PermissionRequest& req) const {
@@ -717,38 +743,39 @@ bool PermissionEngine::changes_nothing(const PermissionRequest& req) const {
     ShellContext ctx = req.shell;
     if (ctx.kind.empty()) ctx.kind = default_shell_;
     ctx.closed = nullptr;
+    ctx.closed_in = nullptr;
     return is_readonly_shell_command(req.target, ctx);
 }
 
-// Whether a command names a file that the policy of a packed program closes to `read`. Then it asks in every mode.
-bool PermissionEngine::names_locked_file(const PermissionRequest& req) const {
-    if (!req.shell.closed) return false;
-    const FileRules rules = rules_for_command(req).only_locked();
-    if (!rules.any()) return false;
+// Whether a command names or shows a file that the policy of a packed program closes. Then it asks in every mode.
+bool PermissionEngine::shows_locked_file(const PermissionRequest& req) const {
     ShellContext ctx = req.shell;
-    ctx.closed = [&](const std::string& path) { return rules.path(path) != FileRules::Access::Open; };
-    return names_closed_file(req.target, ctx);
+    look_up_files(ctx, rules_for_command(req, "read").only_locked(), rules_for_command(req, "glob").only_locked());
+    return shows_closed_file(req.target, ctx);
 }
 
-// For the question about a command: the first file in it that a rule closes to `read`, and which rule that is.
-std::string PermissionEngine::named_file_with_rule(const PermissionRequest& req) const {
-    if (!req.shell.closed) return "";
-    const FileRules rules = rules_for_command(req);
-    std::string out;
+// For the question about a command: the first file in it that a rule closes.
+std::optional<ClosedFile> PermissionEngine::file_with_rule(const PermissionRequest& req) const {
+    std::optional<ClosedFile> found;
     ShellContext ctx = req.shell;
-    ctx.closed = [&](const std::string& path) {
-        PermissionRule rule;
-        const FileRules::Access access = rules.path(path, &rule);
-        if (access == FileRules::Access::Open) return false;
-        if (out.empty()) {
-            const std::string name = path_below(ctx.workspace_dir, plain_path(path));
-            out = access == FileRules::Access::Denied ? "a rule forbids reading " : "a rule says to ask before reading ";
-            out += (name.empty() ? plain_path(path) : name) + ": " + permission_effect_name(rule.effect) + " " +
-                   (rule.tool_pattern.empty() ? "*" : rule.tool_pattern) + " " + (rule.target_pattern.empty() ? "**" : rule.target_pattern);
-        }
-        return true;
+    FileRules reading = rules_for_command(req, "read"), naming = rules_for_command(req, "glob");
+    if (mode() == ApprovalMode::Yolo) {  // the others don't count then
+        reading = reading.only_locked();
+        naming = naming.only_locked();
+    }
+    look_up_files(ctx, std::move(reading), std::move(naming), &found);
+    return shows_closed_file(req.target, ctx) ? found : std::nullopt;
+}
+
+// Whether a rule or an answer can allow single parts of a command.
+bool PermissionEngine::allows_parts_of_commands() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto part = [](const PermissionRule& rule) {
+        return rule.effect == PermissionEffect::Allow && (rule.tool_pattern.empty() || glob_match(rule.tool_pattern, "shell")) &&
+               rule.target_pattern.find_first_of("*?") != std::string::npos;
     };
-    return names_closed_file(req.target, ctx) ? out : "";
+    return std::any_of(locked_rules_.begin(), locked_rules_.end(), part) || std::any_of(rules_.begin(), rules_.end(), part) ||
+           std::any_of(approvals_.begin(), approvals_.end(), [](const ApprovalRule& rule) { return rule.tool == "shell"; });
 }
 
 std::string PermissionEngine::deletes_too_much(const PermissionRequest& req) const {
@@ -848,11 +875,13 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& a
     const PermissionRequest req = complete(asked);
     // Comes before every rule and mode.
     if (req.tool_name == "shell" && !deletes_too_much(req).empty()) return PermissionEffect::Deny;
-    const bool names_locked = req.tool_name == "shell" && names_locked_file(req);
+    const bool shows_locked = req.tool_name == "shell" && shows_locked_file(req);
+    // Looking through folders can take a moment, so it comes before the lock. What it finds stays in the request.
+    if (req.shell.closed_in && allows_parts_of_commands()) (void)shell_command_steps(req.target, req.shell);
     std::lock_guard<std::mutex> lock(mu_);
 
     RuleAnswer<PermissionRule> answer = rules_for_call(req);
-    if (names_locked && answer.effect != PermissionEffect::Deny) answer = {PermissionEffect::Ask, nullptr, true};
+    if (shows_locked && answer.effect != PermissionEffect::Deny) answer = {PermissionEffect::Ask, nullptr, true};
     if (locked_ask_out) *locked_ask_out = answer.locked;
     if (explicit_ask_out) *explicit_ask_out = answer.effect == PermissionEffect::Ask;
     if (answer.effect) return *answer.effect;
@@ -1015,7 +1044,7 @@ ApprovalResult PermissionEngine::read_cli_answer(TerminalQuestion& terminal) {
 bool PermissionEngine::hook_can_approve(const PermissionRequest& req, bool a_rule_asks) const {
     if (a_rule_asks || req.tool_name != "shell") return !a_rule_asks;
     const PermissionRequest full = complete(req);
-    return !may_name_secret(full.target, full.shell) && !names_closed_file(full.target, full.shell);
+    return !may_name_secret(full.target, full.shell) && !shows_closed_file(full.target, full.shell);
 }
 
 PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const HookVerdict* hook) {
@@ -1065,9 +1094,11 @@ PermissionDecision PermissionEngine::decide(const PermissionRequest& asked, cons
     }
     if (hook && hook->allows && hook_can_approve(req, a_rule_asks)) return PermissionDecision{true, "allow_hook", ""};
 
-    const std::string rule = req.tool_name == "shell" ? named_file_with_rule(req) : "";
+    const std::optional<ClosedFile> file = req.tool_name == "shell" ? file_with_rule(req) : std::nullopt;
     if (non_interactive_ && !ask_cb_) {
-        const std::string why = !rule.empty()   ? rule
+        // The model reads this, so it doesn't get names that a rule for `glob` hides.
+        const bool tell = file && file->content && rules_for_command(req, "glob").path(file->path) == FileRules::Access::Open;
+        const std::string why = file            ? closed_file_in_words(*file, req.shell.workspace_dir, tell)
                                 : is_locked_ask ? "locked ask rule"
                                 : hook_question ? "a hook asks for confirmation"
                                                 : "pass --yolo or add an allow rule";
@@ -1084,8 +1115,14 @@ PermissionDecision PermissionEngine::decide(const PermissionRequest& asked, cons
 
     // Serialize interactive prompts across concurrent tool workers (e.g. Promise.all in code_exec)
     // and re-evaluate rules after acquiring the lock so AllowSession/AllowAlways/Yolo answers apply immediately.
+    const int64_t before = unix_now_ms();
     const auto ask_lk = lock_unless(ask_mu_, req.withdrawn);
     if (!ask_lk.owns_lock()) return PermissionDecision{false, "deny", "Nobody waits for the answer any more"};
+    if (req.shell.looked_up && unix_now_ms() - before > 1000) {
+        // Somebody has answered another question first. The files can be different by now.
+        req.shell.looked_up = nullptr;
+        req = complete(req);
+    }
     {
         bool re_locked_ask = false;
         PermissionEffect re_eff = evaluate_with_meta(req, &re_locked_ask);
@@ -1119,7 +1156,7 @@ PermissionDecision PermissionEngine::decide(const PermissionRequest& asked, cons
     if (hook_question) {
         req.summary = "A hook asks" + (hook_question->empty() ? "" : ": " + *hook_question);
     }
-    if (!rule.empty()) req.summary = (hook_question ? req.summary + ". " : "") + "A" + rule.substr(1);
+    if (file) req.summary = (hook_question ? req.summary + ". " : "") + "A" + closed_file_in_words(*file, req.shell.workspace_dir, true).substr(1);
 
     AskCallback cb = ask_cb_ ? ask_cb_ : default_cli_prompt;
     ApprovalResult ans = cb(req);

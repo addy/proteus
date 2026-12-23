@@ -163,6 +163,7 @@ LIB_SRCS    := \
 	src/security/delete_guard.cpp \
 	src/security/approval_rules.cpp \
 	src/security/file_rules.cpp \
+	src/security/folder_reads.cpp \
 	src/security/permissions.cpp \
 	src/security/github_tokens.cpp \
 	src/security/project_trust.cpp \
