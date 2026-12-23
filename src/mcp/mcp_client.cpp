@@ -1208,8 +1208,15 @@ static bool mcpc_knows_no_session(const std::string& body, int64_t call) {
     const auto is_one_of = [&](std::initializer_list<const char*> texts) {
         return std::any_of(texts.begin(), texts.end(), [&](const char* text) { return said == text; });
     };
-    const auto starts_with_one_of = [&](std::initializer_list<const char*> texts) {
-        return std::any_of(texts.begin(), texts.end(), [&](const char* text) { return said.starts_with(text); });
+    // These can have one more word behind them: "provided", or the ID.
+    const auto starts_with_one_of = [&](std::initializer_list<std::string_view> texts) {
+        return std::any_of(texts.begin(), texts.end(), [&](std::string_view text) {
+            if (!said.starts_with(text)) return false;
+            std::string_view rest = std::string_view(said).substr(text.size());
+            if (!rest.empty() && rest[0] != ':' && rest[0] != ' ') return false;
+            while (rest.starts_with(':') || rest.starts_with(' ')) rest.remove_prefix(1);
+            return rest.find_first_of(" \t\r\n") == std::string_view::npos;
+        });
     };
     return said.find("mcp-session-id") != std::string::npos ||
            starts_with_one_of({"no valid session id", "invalid session id", "invalid or missing session id", "missing or invalid session id",
