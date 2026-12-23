@@ -122,7 +122,7 @@ private:
         std::string type = mcc_type(part);
         const std::string from = uri.empty() ? "" : ", from " + mcp_line(uri);
         const auto raw = yyjson_is_str(data) ? base64_decode({yyjson_get_str(data), yyjson_get_len(data)}) : std::nullopt;
-        if (!raw || raw->empty()) {
+        if (!raw || (raw->empty() && std::string_view(what) != "File")) {  // a file can be empty, a picture can't
             add_line("[" + std::string(what) + ": " + type + from + ", its data can't be read]");
             return;
         }
