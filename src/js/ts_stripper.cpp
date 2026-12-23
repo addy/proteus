@@ -151,7 +151,10 @@ private:
             while (is_name_char(t.end)) ++t.end;
         } else if (c == '"' || c == '\'') {
             t.kind = TsKind::Text;
-            while (t.end < src_.size() && src_[t.end] != c && src_[t.end] != '\n') t.end += src_[t.end] == '\\' ? 2 : 1;
+            while (t.end < src_.size() && src_[t.end] != c && src_[t.end] != '\n') {
+                const bool escapes = src_[t.end] == '\\';
+                t.end += escapes && src_.substr(t.end + 1, 2) == "\r\n" ? 3 : escapes ? 2 : 1;
+            }
             t.end = std::min(t.end + 1, src_.size());
         } else if (c == '`') {
             return template_piece(t);

@@ -375,15 +375,15 @@ constexpr const char* kWebApis = R"JS(((toUtf8, fromUtf8, clone) => {
     }
     get search() { return this.#url.query ? "?" + this.#url.query : ""; }
     set search(value) {
-      const text = clean(value).replace(/^\?/, "");
-      this.#url.query = text ? encode(text, inQuery).replaceAll("'", ports.has(this.#url.protocol) ? "%27" : "'") : null;
+      const text = clean(value);  // "?" is an empty query, and "" is none
+      this.#url.query = text ? encode(text.replace(/^\?/, ""), inQuery).replaceAll("'", ports.has(this.#url.protocol) ? "%27" : "'") : null;
       this.#readParams();
     }
     get searchParams() { return this.#params; }
     get hash() { return this.#url.fragment ? "#" + this.#url.fragment : ""; }
     set hash(value) {
-      const text = clean(value).replace(/^#/, "");
-      this.#url.fragment = text ? encode(text, inFragment) : null;
+      const text = clean(value);
+      this.#url.fragment = text ? encode(text.replace(/^#/, ""), inFragment) : null;
     }
     toString() { return this.href; }
     toJSON() { return this.href; }
