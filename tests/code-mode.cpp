@@ -10,6 +10,7 @@
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
 #include "js/promoted_tools.hpp"
+#include "js/ts_stripper.hpp"
 #include "mcp/mcp_client.hpp"
 #include "mcp/mcp_server.hpp"
 #include "overlay/overlay.hpp"
@@ -27,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <pthread.h>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1119,6 +1121,30 @@ TEST(typescript_that_is_more_than_types_gets_a_hint) {
     }
     // What only describes an enum that exists elsewhere is fine.
     CHECK_CASE(run_alone("declare enum E { A }\nreturn 1;").output == "1", "declare enum");
+}
+
+// A script that calls itself often leaves little of the stack to what it calls, and whoever goes beyond its end ends the program.
+TEST(typescript_fits_on_every_stack) {
+    pthread_attr_t attr;
+    EXPECT_EQ(pthread_attr_init(&attr), 0);
+    EXPECT_EQ(pthread_attr_setstacksize(&attr, 320 * 1024), 0);
+    static std::string few, many;
+    const auto strip = [](void*) -> void* {
+        const auto nested = [](int levels) {
+            std::string code = "x = ";
+            for (int i = 0; i < levels; ++i) code += "f<T>(";
+            return proteus::strip_typescript_types(code + "a as number" + std::string(static_cast<size_t>(levels), ')') + ";").js;
+        };
+        few = nested(3);
+        many = nested(3000);
+        return nullptr;
+    };
+    pthread_t thread;
+    EXPECT_EQ(pthread_create(&thread, &attr, strip, nullptr), 0);
+    EXPECT_EQ(pthread_join(thread, nullptr), 0);
+    (void)pthread_attr_destroy(&attr);
+    CHECK_CASE(!has(few, "<") && !has(few, "number") && has(few, "a"), few);
+    CHECK_CASE(!many.empty(), "a lot of nested code");
 }
 
 TEST(a_mistake_in_typescript_is_reported_where_it_is) {
