@@ -120,7 +120,7 @@ int qjs_interrupt_handler(JSContext* ctx, void* opaque) {
 std::string js_val_to_string(JSContext* ctx, JSValueConst val) {
     if (JS_IsUndefined(val)) return "undefined";
     if (JS_IsNull(val)) return "null";
-    if (JS_IsString(val) || JS_IsError(val)) {
+    if (JS_IsString(val) || is_js_error(ctx, val)) {
         const char* s = JS_ToCString(ctx, val);
         std::string out = to_valid_utf8(s ? s : "");
         if (s) JS_FreeCString(ctx, s);
@@ -170,7 +170,7 @@ std::string js_error_to_string(JSContext* ctx, JSValueConst error, size_t max_by
         utf8_truncate(out, max_bytes);
         out += "...(truncated)";
     }
-    if (!JS_IsError(error)) return out;
+    if (!is_js_error(ctx, error)) return out;
     JSValue stack = JS_GetPropertyStr(ctx, error, "stack");
     const std::string lines = JS_IsString(stack) ? js_val_to_string(ctx, stack) : "";
     JS_FreeValue(ctx, stack);
@@ -181,7 +181,7 @@ std::string js_error_to_string(JSContext* ctx, JSValueConst error, size_t max_by
         if (!line.empty() && is_line_of_script(*static_cast<SandboxState*>(JS_GetContextOpaque(ctx)), line)) out.append("\n").append(line);
     }
     const auto add_reason = [&](JSValue reason) {
-        if (JS_IsError(reason)) out += "\nCaused by: " + js_error_to_string(ctx, reason, max_bytes / 8, depth + 1);
+        if (is_js_error(ctx, reason)) out += "\nCaused by: " + js_error_to_string(ctx, reason, max_bytes / 8, depth + 1);
         if (JS_IsException(reason)) JS_FreeValue(ctx, JS_GetException(ctx));
         JS_FreeValue(ctx, reason);
     };

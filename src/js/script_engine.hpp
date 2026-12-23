@@ -22,4 +22,7 @@ JSValue eval_script(JSContext* ctx,
                     const char* file_name,
                     bool only_compile = false);
 
+// An Error, or a DOMException, such as those of atob() and structuredClone(). For QuickJS, that is no Error.
+bool is_js_error(JSContext* ctx, JSValueConst value);
+
 }  // namespace proteus

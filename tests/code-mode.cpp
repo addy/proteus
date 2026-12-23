@@ -1149,6 +1149,29 @@ TEST(timers_run_while_a_tool_does) {
     CHECK_CASE(returned.output == "the tool is done\n\nResult:\n1", returned.output);
 }
 
+// atob() and structuredClone() throw a DOMException, which is no Error for QuickJS.
+TEST(every_kind_of_error_has_a_text) {
+    const Snippet snippets[] = {
+        {"return structuredClone({ run() {} });", "Error: DataCloneError: structuredClone can't copy this value: unsupported object class\n    at <anonymous> (<code_exec>:1)"},
+        {"const text = 'not base64!';\nreturn atob(text);", "Error: InvalidCharacterError: The string to be decoded is not correctly encoded\n    at atob (native)\n    at <anonymous> (<code_exec>:2)"},
+        {"const error = new DOMException('It took too long', 'TimeoutError');\nthrow new Error('No answer', { cause: error });",
+         "Error: No answer\n    at <anonymous> (<code_exec>:2)\nCaused by: TimeoutError: It took too long\n    at <anonymous> (<code_exec>:1)"},
+        {"tools.unknown;\nPromise.reject(new DOMException('gone', 'AbortError'));", "Error: A call that wasn't awaited failed: AbortError: gone\n    at <anonymous> (<code_exec>:2)"},
+    };
+    for (const Snippet& s : snippets) {
+        const std::string output = lines_only(run_alone(s.code).output);
+        CHECK_CASE(output == s.result, std::string(s.code) + " -> " + output);
+    }
+    const auto caught = run_alone("try { atob('?'); } catch (e) { console.log('failed:', e); }");
+    CHECK_CASE(!caught.is_error && caught.output.starts_with("failed: InvalidCharacterError: "), caught.output);
+
+    AgentRig rig("proteus_error_texts", kNoServer);
+    EXPECT_TRUE(rig.hooks.load_js_plugin_source("decoder", "export default (agent) => agent.registerTool({ name: 'decode', description: 'Decodes', "
+                                                           "inputSchema: { type: 'object' }, execute: () => atob('?') });").ok());
+    const auto plugin = rig.agent()->dispatch_tool_governed("decode", "{}");
+    CHECK_CASE(plugin.is_error && has(plugin.output, "InvalidCharacterError: "), "a plugin: " + plugin.output);
+}
+
 TEST(scripts_have_what_browsers_and_node_have) {
     const Snippet snippets[] = {
         // console

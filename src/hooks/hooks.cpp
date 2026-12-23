@@ -112,7 +112,7 @@ namespace {
 
 std::string js_to_str(JSContext* ctx, JSValueConst v) {
     if (JS_IsUndefined(v) || JS_IsNull(v)) return "";
-    if (JS_IsString(v) || JS_IsError(v)) {
+    if (JS_IsString(v) || is_js_error(ctx, v)) {
         const char* s = JS_ToCString(ctx, v);
         std::string out = to_valid_utf8(s ? s : "");
         if (s) JS_FreeCString(ctx, s);
