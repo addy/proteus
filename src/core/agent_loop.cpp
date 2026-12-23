@@ -3340,6 +3340,23 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
     // the user sees the real call and answers once.
     const std::string* hook_question = force_ask ? &force_ask_reason : nullptr;
 
+    const auto logged = [&](ToolExecutionResult res, const std::string& decision, const std::string& id = "") {
+        if (store_ && store_->is_open() && !session_id_.empty()) {
+            ToolAuditRecord aud;
+            aud.id = id;
+            aud.session_id = session_id_;
+            aud.parent_call_id = parent_call_id;
+            aud.tool_name = tool_name;
+            aud.args_json = effective_args;
+            aud.decision = decision;
+            aud.duration_ms = unix_now_ms() - t0;
+            aud.result_summary = utf8_prefix(res.output, 512);
+            aud.is_error = res.is_error;
+            (void)store_->log_tool_audit(aud);
+        }
+        return res;
+    };
+
     // 2. Code Mode tools: tool_search & code_exec
     if (tool_name == "tool_search") {
         if (hook_question && permissions_) {
@@ -3382,24 +3399,8 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
     }
 
     if (tool_name == "code_exec") {
-        std::string call_id = generate_id("ce");
+        const std::string call_id = generate_id("ce");
         std::string decision_label = "allow";
-        auto logged = [&](ToolExecutionResult res) {
-            if (store_ && store_->is_open() && !session_id_.empty()) {
-                ToolAuditRecord aud;
-                aud.id = call_id;
-                aud.session_id = session_id_;
-                aud.parent_call_id = parent_call_id;
-                aud.tool_name = "code_exec";
-                aud.args_json = effective_args;
-                aud.decision = decision_label;
-                aud.duration_ms = unix_now_ms() - t0;
-                aud.result_summary = utf8_prefix(res.output, 512);
-                aud.is_error = res.is_error;
-                (void)store_->log_tool_audit(aud);
-            }
-            return res;
-        };
         PermissionDecision dec{true, decision_label, ""};
         if (permissions_) {
             PermissionRequest preq{"code_exec", "quickjs-ng", "Execute Code Mode script", effective_args};
@@ -3407,13 +3408,13 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             decision_label = dec.decision_label;
         }
         t0 = unix_now_ms();  // leaves out the time the question was open
-        if (!dec.allowed) return logged({"Permission denied: " + dec.reason, true, "", decision_label});
+        if (!dec.allowed) return logged({"Permission denied: " + dec.reason, true, "", decision_label}, decision_label, call_id);
 
         yyjson_doc* d = yyjson_read(effective_args.c_str(), effective_args.size(), 0);
         std::string code = d ? j_str(yyjson_doc_get_root(d), "code") : "";
         int timeout_ms = d ? static_cast<int>(j_i64(yyjson_doc_get_root(d), "timeout_ms", 30000)) : 30000;
         if (d) yyjson_doc_free(d);
-        if (code.empty()) return logged({"Error: code_exec requires 'code'", true, "", decision_label});
+        if (code.empty()) return logged({"Error: code_exec requires 'code'", true, "", decision_label}, decision_label, call_id);
         if (timeout_ms < 200) timeout_ms = 200;
         if (timeout_ms > 120000) timeout_ms = 120000;
 
@@ -3455,7 +3456,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         ToolExecutionResult res{std::move(cm.output), cm.is_error, "", decision_label};
         res.only_read = only_read.load();
         res.images = images.take_all();
-        return apply_post_hook(logged(std::move(res)));
+        return apply_post_hook(logged(std::move(res), decision_label, call_id));
     }
 
     // 3. Live step tracker & subagent tools
@@ -3469,22 +3470,20 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
     }
 
     if (tool_name == "subagent") {
-        if (permissions_) {
-            PermissionRequest preq{"subagent", "child-agent", "Spawn in-process subagent", effective_args};
-            auto dec = permissions_->check(preq, hook_question);
-            if (!dec.allowed) return {"Permission denied: " + dec.reason, true, "", dec.decision_label};
-        }
-        return apply_post_hook(run_subagent_tool(effective_args, should_cancel));
+        PermissionDecision dec{true, "allow", ""};
+        if (permissions_) dec = permissions_->check({"subagent", "child-agent", "Spawn in-process subagent", effective_args}, hook_question);
+        t0 = unix_now_ms();
+        if (!dec.allowed) return logged({"Permission denied: " + dec.reason, true, "", dec.decision_label}, dec.decision_label);
+        return apply_post_hook(logged(run_subagent_tool(effective_args, should_cancel), dec.decision_label));
     }
 
     // 4. Plugin-registered JS tools
     if (hooks_ && hooks_->has_plugin_tool(tool_name)) {
-        if (permissions_) {
-            PermissionRequest preq{tool_name, "plugin", "Execute plugin tool " + tool_name, effective_args};
-            auto dec = permissions_->check(preq, hook_question);
-            if (!dec.allowed) return {"Permission denied: " + dec.reason, true, "", dec.decision_label};
-        }
-        return apply_post_hook(from_others(hooks_->execute_plugin_tool(tool_name, effective_args, should_cancel)));
+        PermissionDecision dec{true, "allow", ""};
+        if (permissions_) dec = permissions_->check({tool_name, "plugin", "Execute plugin tool " + tool_name, effective_args}, hook_question);
+        t0 = unix_now_ms();
+        if (!dec.allowed) return logged({"Permission denied: " + dec.reason, true, "", dec.decision_label}, dec.decision_label);
+        return apply_post_hook(logged(from_others(hooks_->execute_plugin_tool(tool_name, effective_args, should_cancel)), dec.decision_label));
     }
 
     // 5. MCP tools & resources
