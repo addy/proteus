@@ -2083,8 +2083,27 @@ TEST(questions_on_the_terminal_can_end_early) {
         const TimedCall over([&] { return line(question); });
         CHECK_CASE(over.output == "no answer" && over.ms < kAtOnceMs, over.what());
     }
+    {
+        // Nobody waits any more when the line is there.
+        EXPECT_TRUE(type("late\n"));
+        proteus::TerminalQuestion question([&] {
+            struct pollfd rest{typing[0], POLLIN, 0};
+            return poll(&rest, 1, 0) == 0;
+        }, typing[0]);
+        EXPECT_EQ(line(question).output, std::string("no answer"));
+    }
+    {
+        nobody_waits.store(false);
+        proteus::TerminalQuestion question(withdrawn, typing[0]);
+        EXPECT_TRUE(question.is_open() && type("for the next one\n"));
+        nobody_waits.store(true);
+        EXPECT_EQ(line(question).output, std::string("no answer"));
+        EXPECT_TRUE(!proteus::TerminalQuestion(withdrawn, typing[0]).is_open());
+    }
+    EXPECT_TRUE(!proteus::TerminalQuestion(withdrawn, typing[0]).is_open());
     close(typing[1]);
     proteus::TerminalQuestion question(nullptr, typing[0]);
+    EXPECT_EQ(line(question).output, std::string("for the next one"));
     EXPECT_EQ(line(question).output, std::string("no answer"));
     close(typing[0]);
 }
