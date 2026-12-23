@@ -238,7 +238,7 @@ The answer is a JSON object on `stdout`, or what the handler returns. Other text
 
 A plugin is a `.js` or `.ts` file right in the folder `hooks/`, with a function as its default export. The function can be `async`. Proteus names files there that look like a plugin but aren't one, such as `guard.mjs` or `guard/index.js`, unless a hook in `hooks.json` runs them.
 
-Your plugins share a QuickJS-NG runtime, which is separate from `code_exec`. Those of a project have another one. So they can't reach what belongs to yours, and if both register a tool or a command with the same name, yours counts. In TypeScript, plugins can use [the same types as a script](TOOLS_AND_SAFETY.md#code-mode-tool_search--code_exec):
+Your plugins share a QuickJS-NG runtime, which is separate from `code_exec`. Those of a project have another one. So they can't reach what belongs to yours, and neither of the two waits for the other. If both register a tool or a command with the same name, yours counts, and Proteus tells you so. In TypeScript, plugins can use [the same types as a script](TOOLS_AND_SAFETY.md#code-mode-tool_search--code_exec):
 
 ```ts
 export default function (agent) {

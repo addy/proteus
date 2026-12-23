@@ -214,17 +214,19 @@ int plugin_interrupt_cb(JSContext* ctx, void* opaque) {
 }
 
 // Registers something under its name, in place of what had the name before. But what comes with a project takes no name away
-// from the user's own plugins.
+// from the user's own plugins. The user learns about that, because one of the two doesn't work then.
 template <typename T>
-void hook_register(std::mutex& mu, std::vector<T>& list, T item) {
-    std::lock_guard<std::mutex> lk(mu);
-    for (auto& existing : list) {
-        if (existing.name == item.name) {
-            if (existing.of_project || !item.of_project) existing = std::move(item);
-            return;
-        }
+void hook_register(const HookEngine::Impl& impl, std::vector<T>& list, T item, const std::string& what) {
+    const std::string name = printable_line(item.name);
+    {
+        std::lock_guard<std::mutex> lk(impl.registered->mu);
+        const auto existing = std::find_if(list.begin(), list.end(), [&](const T& other) { return other.name == item.name; });
+        if (existing == list.end()) return list.push_back(std::move(item));
+        const bool both = existing->of_project != item.of_project;
+        if (existing->of_project || !item.of_project) *existing = std::move(item);
+        if (!both) return;
     }
-    list.push_back(std::move(item));
+    impl.engine->report_once(what + " " + name, "Your plugins and those of the project both have a " + what + " \"" + name + "\". Proteus uses yours.");
 }
 
 bool matcher_matches(std::string_view matcher, std::string_view subject) {
@@ -689,7 +691,7 @@ static JSValue js_plugin_register_tool(JSContext* ctx, JSValueConst, int argc, J
     auto* impl = static_cast<HookEngine::Impl*>(JS_GetContextOpaque(ctx));
     if (impl && argc >= 3) {
         PluginTool tool{{js_to_str(ctx, argv[0]), js_to_str(ctx, argv[1]), js_to_str(ctx, argv[2])}, impl->of_project};
-        hook_register(impl->registered->mu, impl->registered->plugin_tools, std::move(tool));
+        hook_register(*impl, impl->registered->plugin_tools, std::move(tool), "tool");
     }
     return JS_UNDEFINED;
 }
@@ -699,7 +701,7 @@ static JSValue js_plugin_register_command(JSContext* ctx, JSValueConst, int argc
     if (impl && argc >= 3) {
         PluginCommandInfo ci{js_to_str(ctx, argv[0]), js_to_str(ctx, argv[1]),
                              js_to_str(ctx, argv[2]), impl->of_project};
-        hook_register(impl->registered->mu, impl->registered->plugin_commands, std::move(ci));
+        hook_register(*impl, impl->registered->plugin_commands, std::move(ci), "command");
     }
     return JS_UNDEFINED;
 }
@@ -736,7 +738,7 @@ static JSValue js_plugin_mcp_call(JSContext* ctx, JSValueConst, int argc, JSValu
     }
     const auto set_called_server = [&](const std::string& name) {
         std::lock_guard<std::mutex> lk(impl->registered->mu);
-        impl->registered->called_server = name;
+        impl->registered->called_servers[impl->of_project] = name;
         return impl->registered->output_folder;
     };
     const std::string folder = set_called_server(srv);
@@ -804,9 +806,10 @@ HookEngine::~HookEngine() {
             materialized_dir_.clear();
         }
     }
-    std::lock_guard<std::mutex> lk(mu_);
-    delete own_plugins_;
-    delete project_plugins_;
+    for (Runtime* runtime : {&own_runtime_, &project_runtime_}) {
+        std::lock_guard<std::mutex> lk(runtime->mu);
+        delete runtime->plugins;
+    }
 }
 
 Result<std::string> HookEngine::materialize_zip_hook(const std::string& zip_path) const {
@@ -912,7 +915,7 @@ static void use_stack_of_this_thread(JSRuntime* rt) {
 }
 
 Status HookEngine::ensure_js_runtime_locked(bool of_project) {
-    Impl*& plugins = plugins_locked(of_project);
+    Impl*& plugins = runtime_of(of_project).plugins;
     if (plugins && plugins->ctx) return Status::Ok();
     delete plugins;
     plugins = new Impl();
@@ -1002,11 +1005,12 @@ Status HookEngine::load_js_plugin_source(const std::string& plugin_name,
                                          const std::string& source_code,
                                          const std::string& display_path,
                                          Layer layer) {
-    std::lock_guard<std::mutex> lk(mu_);
     const bool of_project = layer == Layer::Project;
+    Runtime& runtime = runtime_of(of_project);
+    std::lock_guard<std::mutex> lk(runtime.mu);
     auto st = ensure_js_runtime_locked(of_project);
     if (!st.ok()) return st;
-    Impl* const plugins = plugins_locked(of_project);
+    Impl* const plugins = runtime.plugins;
     use_stack_of_this_thread(plugins->rt);
     plugins->clock.start(event_limit_ms_);
 
@@ -1053,6 +1057,14 @@ void HookEngine::report(const std::string& text) const {
     else untold_.push_back(text);
 }
 
+void HookEngine::report_once(const std::string& id, const std::string& text) const {
+    {
+        std::lock_guard<std::mutex> lk(report_mu_);
+        if (!reported_.insert(id).second) return;
+    }
+    report(text);
+}
+
 HookOutcome HookEngine::outcome_of(HookRun run, HookEvent ev, const std::string& hook, const std::string& id, const std::string& strict,
                                    const std::string& way_out) const {
     if (run.outcome.cut_off && !strict.empty() && run.outcome.action != HookAction::Deny) {
@@ -1072,10 +1084,7 @@ HookOutcome HookEngine::outcome_of(HookRun run, HookEvent ev, const std::string&
     } else if (answered) {
         so = " Proteus takes the answer that it gave before";
     }
-    if (std::unique_lock<std::mutex> lk(report_mu_); reported_.insert(id).second) {
-        lk.unlock();
-        report(what + so + ", and says this only once per session." + way_out);
-    }
+    report_once(id, what + so + ", and says this only once per session." + way_out);
     if (refuses && run.outcome.action != HookAction::Deny) {
         run.outcome.action = HookAction::Deny;
         run.outcome.reason = what + (may_have ? "" : " This isn't a decision of the hook. Proteus refuses only because of the failure.");
@@ -1782,14 +1791,6 @@ HookOutcome HookEngine::fire(HookEvent ev,
             // After a compaction, the context of the session is still there. Only Claude Code's hooks want to know about it.
             if (handler.event.event == ev && now.is(handler.event.moment) && !now.compacted) handlers.emplace_back(i, handler);
         }
-        // A server's question can't wait for a plugin that is waiting for that server.
-        const bool is_question = ev == HookEvent::McpSampling || ev == HookEvent::McpElicitation;
-        if (!handlers.empty() && is_question && !registered_.called_server.empty() &&
-            match_subject.ends_with(":" + registered_.called_server)) {
-            combined.action = HookAction::Deny;
-            combined.reason = "the plugins can't decide about it while one of them waits for this server";
-            return combined;
-        }
         for (const auto& s : registered_.shell_hooks) {
             const bool fits = s.claude_code || (!now.compacted && std::any_of(names.begin(), names.end(), [&](const std::string& name) {
                                   return matcher_matches(s.matcher, name);
@@ -1798,28 +1799,42 @@ HookOutcome HookEngine::fire(HookEvent ev,
         }
     }
 
+    // A server's question can't wait for a plugin that is waiting for that server, and neither for one that could be waiting
+    // for such a plugin. So no plugin decides about it then.
+    const auto asks_who_waits = [&] {
+        if (ev != HookEvent::McpSampling && ev != HookEvent::McpElicitation) return false;
+        std::lock_guard<std::mutex> lk(registered_.mu);
+        return std::any_of(std::begin(registered_.called_servers), std::end(registered_.called_servers),
+                           [&](const std::string& server) { return !server.empty() && match_subject.ends_with(":" + server); });
+    };
+
     // 1. Handlers of plugins. One that fails doesn't keep the others from running.
-    if (!handlers.empty()) {
-        const auto lk = lock_unless(mu_, should_cancel);
-        for (const auto& [number, handler] : handlers) {
-            const std::string input = add_hook_facts(cur_payload, {{"hook_event_name", handler.event_name}});
-            auto res = lk ? call_js_locked(plugins_locked(handler.of_project), "__proteus_fire", std::to_string(number), input, event_limit_ms_, should_cancel) : hook_cancelled();
-            if (!res.ok() && (ends_soon() || res.error->code == kHookCancelled)) {
-                combined.cut_off = true;  // that isn't the plugin's fault
-                break;
-            }
-            HookRun run;
-            if (res.ok()) hook_read_answer(ev, clean_json_text(std::move(*res.value)), run);
-            else run.failure = "failed: " + hook_words(res.error->message);
-            if (run.outcome.action == HookAction::Deny && run.outcome.reason.empty()) run.outcome.reason = "Blocked by plugin " + handler.plugin;
-            if (run.outcome.action == HookAction::Ask && run.outcome.reason.empty()) run.outcome.reason = "Confirmation requested by plugin " + handler.plugin;
-            tell(handler.event_name, run.message);
-            const std::string hook = "Plugin '" + handler.plugin + "': Its " + handler.event_name + " handler";
-            const bool may_guard = ev == HookEvent::PreToolUse && !handler.fail_closed;
-            const std::string strict = may_guard ? "It may be there to refuse the call" : handler.fail_closed.value_or(false) ? "It has \"failClosed\"" : "";
-            const std::string way_out = may_guard ? " If it only watches, add {failClosed: false} to its agent.on()." : "";
-            if (add(outcome_of(std::move(run), ev, hook, "plugin " + std::to_string(number), strict, way_out), handler.of_project)) return combined;
+    for (const auto& [number, handler] : handlers) {
+        const std::string input = add_hook_facts(cur_payload, {{"hook_event_name", handler.event_name}});
+        Runtime& runtime = runtime_of(handler.of_project);
+        bool no_answer = asks_who_waits();
+        const auto lk = lock_unless(runtime.mu, [&] { return no_answer || (no_answer = asks_who_waits()) || (should_cancel && should_cancel()); });
+        if (no_answer) {
+            combined.action = HookAction::Deny;
+            combined.reason = "the plugins can't decide about it while one of them waits for this server";
+            return combined;
         }
+        auto res = lk ? call_js_locked(runtime.plugins, "__proteus_fire", std::to_string(number), input, event_limit_ms_, should_cancel) : hook_cancelled();
+        if (!res.ok() && (ends_soon() || res.error->code == kHookCancelled)) {
+            combined.cut_off = true;  // that isn't the plugin's fault
+            break;
+        }
+        HookRun run;
+        if (res.ok()) hook_read_answer(ev, clean_json_text(std::move(*res.value)), run);
+        else run.failure = "failed: " + hook_words(res.error->message);
+        if (run.outcome.action == HookAction::Deny && run.outcome.reason.empty()) run.outcome.reason = "Blocked by plugin " + handler.plugin;
+        if (run.outcome.action == HookAction::Ask && run.outcome.reason.empty()) run.outcome.reason = "Confirmation requested by plugin " + handler.plugin;
+        tell(handler.event_name, run.message);
+        const std::string hook = "Plugin '" + handler.plugin + "': Its " + handler.event_name + " handler";
+        const bool may_guard = ev == HookEvent::PreToolUse && !handler.fail_closed;
+        const std::string strict = may_guard ? "It may be there to refuse the call" : handler.fail_closed.value_or(false) ? "It has \"failClosed\"" : "";
+        const std::string way_out = may_guard ? " If it only watches, add {failClosed: false} to its agent.on()." : "";
+        if (add(outcome_of(std::move(run), ev, hook, "plugin " + std::to_string(number), strict, way_out), handler.of_project)) return combined;
     }
 
     // 2. Run matching external shell JSON hooks
@@ -1898,8 +1913,9 @@ bool HookEngine::has_plugin_tool(const std::string& name) const {
 ToolExecutionResult HookEngine::execute_plugin_tool(const std::string& name,
                                                     const std::string& args_json,
                                                     const std::function<bool()>& should_cancel) {
-    const auto lk = lock_unless(mu_, should_cancel);
-    Impl* const plugins = plugins_locked(hook_is_of_project(registered_.mu, registered_.plugin_tools, name).value_or(false));
+    Runtime& runtime = runtime_of(hook_is_of_project(registered_.mu, registered_.plugin_tools, name).value_or(false));
+    const auto lk = lock_unless(runtime.mu, should_cancel);
+    Impl* const plugins = lk ? runtime.plugins : nullptr;
     auto res = lk ? call_js_locked(plugins, "__proteus_exec_tool", name, args_json, tool_limit_ms_, should_cancel) : hook_cancelled();
     if (!res.ok()) return {"Plugin tool error: " + res.error->message, true, "", "allow"};
     ToolExecutionResult out{std::move(*res.value), false, "", "allow"};
@@ -1919,9 +1935,10 @@ bool HookEngine::has_plugin_command(const std::string& name) const {
 Result<std::string> HookEngine::invoke_plugin_command(const std::string& name,
                                                       const std::string& arg_text,
                                                       const std::function<bool()>& should_cancel) {
-    const auto lk = lock_unless(mu_, should_cancel);
+    Runtime& runtime = runtime_of(hook_is_of_project(registered_.mu, registered_.plugin_commands, name).value_or(false));
+    const auto lk = lock_unless(runtime.mu, should_cancel);
     if (!lk) return hook_cancelled();
-    Impl* const plugins = plugins_locked(hook_is_of_project(registered_.mu, registered_.plugin_commands, name).value_or(false));
+    Impl* const plugins = runtime.plugins;
     if (plugins) plugins->last_ui_notify.clear();
     auto res = call_js_locked(plugins, "__proteus_exec_cmd", name, arg_text, tool_limit_ms_, should_cancel);
     if (!res.ok()) return res;

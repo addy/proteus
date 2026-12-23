@@ -33,6 +33,7 @@
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -1727,6 +1728,47 @@ TEST(plugins_of_a_project_are_on_their_own) {
     EXPECT_EQ(engine.invoke_plugin_command("hello", "you").value.value_or(""), std::string("theirs\nyou"));
     EXPECT_EQ(engine.invoke_plugin_command("where", "").value.value_or(""), std::string("mine"));
     EXPECT_EQ(engine.status_slots()["project"], std::string("ready"));
+
+    // The user learns which of the two is used.
+    std::vector<std::string> told;
+    engine.set_report_callback([&](const std::string& text) { told.push_back(text); });
+    CHECK_CASE(told.size() == 2 && told[0] == "Your plugins and those of the project both have a tool \"lookup\". Proteus uses yours." &&
+                   told[1] == "Your plugins and those of the project both have a command \"where\". Proteus uses yours.", std::to_string(told.size()) + ": " + (told.empty() ? "" : told[0]));
+    engine.set_report_callback(nullptr);
+}
+
+TEST(plugins_of_a_project_and_of_the_user_run_side_by_side) {
+    // One that is busy, and one that has something to do meanwhile.
+    const std::string busy = R"(export default (agent) => {
+        agent.registerTool({name: "busy", description: "", execute: () => { agent.setStatusSlot("busy", "now"); for (;;); }});
+    };)", quick = R"(export default (agent) => {
+        agent.on("PreToolUse", () => ({decision: "deny", reason: "quick"}));
+        agent.registerTool({name: "quick", description: "", execute: () => "done"});
+        agent.registerCommand("quick", "", () => "done");
+    };)";
+    for (const bool project_is_busy : {true, false}) {
+        proteus::HookEngine engine;
+        engine.set_time_limits(60000, 60000);
+        const auto layer = [&](bool of_project) { return of_project ? proteus::Layer::Project : proteus::Layer::User; };
+        EXPECT_TRUE(engine.load_js_plugin_source("busy", busy, "<inline>", layer(project_is_busy)).ok() &&
+                    engine.load_js_plugin_source("quick", quick, "<inline>", layer(!project_is_busy)).ok());
+        std::atomic<bool> over{false};
+        std::thread other([&] { (void)engine.execute_plugin_tool("busy", "{}", [&] { return over.load(); }); });
+        const std::string who = project_is_busy ? "the project's is busy: " : "the user's is busy: ";
+        int64_t start = proteus::unix_now_ms();
+        while (engine.status_slots().empty() && proteus::unix_now_ms() - start < 60000) usleep(10000);
+        CHECK_CASE(!engine.status_slots().empty(), who + "it doesn't run");
+        start = proteus::unix_now_ms();
+        const auto too_long = [&] { return proteus::unix_now_ms() - start > 20000; };
+        const auto call = engine.fire(proteus::HookEvent::PreToolUse, R"({"tool":"shell","input":{"command":"ls"}})", "shell", too_long);
+        CHECK_CASE(call.reason == "quick", who + "a hook " + call.reason);
+        const auto tool = engine.execute_plugin_tool("quick", "{}", too_long);
+        CHECK_CASE(tool.output == "done", who + "a tool: " + tool.output);
+        const auto command = engine.invoke_plugin_command("quick", "", too_long);
+        CHECK_CASE(command.value.value_or("") == "done", who + "a command");
+        over.store(true);
+        other.join();
+    }
 }
 
 TEST(answers_are_found_or_refused) {

@@ -2413,6 +2413,39 @@ TEST(esc_doesnt_wait_for_another_plugin) {
     CHECK_CASE(tool.output == "Plugin tool error: Cancelled by user" && server.count("wait") == 1, tool.what());
 }
 
+// Two plugins: one of the user, which is waiting for a server, and one that decides about questions of servers.
+TEST(questions_of_servers_dont_wait_for_plugins_that_wait) {
+    const std::string waits = R"JS(
+        export default function (agent) {
+            agent.registerTool({ name: "calls", description: "", execute: async ({ busy }) => {
+                agent.setStatusSlot("calls", "now");
+                for (const end = Date.now() + busy; Date.now() < end;);
+                return await agent.mcp.call("notes", "wait", {});
+            } });
+        }
+    )JS", decides = R"JS(export default (agent) => { agent.on("McpSampling", () => ({ decision: "deny", reason: "decided" })); };)JS";
+    struct Case { bool of_project; int busy_ms; std::string server, answer; };
+    for (const Case& c : {Case{true, 0, "notes", "the plugins can't decide about it while one of them waits for this server"}, {true, 0, "other", "decided"},
+                          {false, 0, "notes", "the plugins can't decide about it while one of them waits for this server"},
+                          {false, 1000, "notes", "the plugins can't decide about it while one of them waits for this server"}}) {
+        StdioServer server;
+        EXPECT_TRUE(server.mcp.connect_server("notes").ok());
+        proteus::HookEngine plugins(&server.mcp);
+        EXPECT_TRUE(plugins.load_js_plugin_source("waits", waits, "<inline>", proteus::Layer::User).ok() &&
+                    plugins.load_js_plugin_source("decides", decides, "<inline>", c.of_project ? proteus::Layer::Project : proteus::Layer::User).ok());
+        std::atomic<bool> over{false};
+        const TimedCall tool([&] { return plugins.execute_plugin_tool("calls", "{\"busy\":" + std::to_string(c.busy_ms) + "}", [&] { return over.load(); }); }, [&] {
+            CHECK_CASE(wait_until([&] { return c.busy_ms > 0 ? !plugins.status_slots().empty() : server.count("wait") == 1; }), "the plugin's call");
+            const int64_t start = proteus::unix_now_ms();
+            const auto outcome = plugins.fire(proteus::HookEvent::McpSampling, "{}", "mcp:sampling:" + c.server, [&] { return proteus::unix_now_ms() - start > kAtOnceMs; });
+            CHECK_CASE(outcome.action == proteus::HookAction::Deny && outcome.reason == c.answer,
+                       c.server + (c.of_project ? ", the project's: " : ", the user's: ") + (outcome.cut_off ? "it has waited" : outcome.reason));
+            over.store(true);
+        });
+        CHECK_CASE(tool.output == "Plugin tool error: Cancelled by user", tool.what());
+    }
+}
+
 TEST(esc_and_the_messages_of_a_turn) {
     // The plugin asks its server about messages in which there is something about French.
     const char* const plugin = R"JS(
