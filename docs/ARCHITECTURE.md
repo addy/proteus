@@ -211,7 +211,7 @@ Cosmopolitan mounts the ZIP appended to the running executable at `/zip/`. Resol
 Hook events (`HookEvent` in `src/hooks/hooks.hpp`):
 `SessionStart`, `SessionEnd`, `PrePrompt`, `PreToolUse`, `PostToolUse`, `PreCompact`, `TurnEnd`, `McpSampling`, `McpElicitation`, `SubagentStart`, `SubagentEnd`, `BackgroundEvent`.
 
-- **QuickJS-NG plugins (`hooks/*.js`, `hooks/*.ts`):** Loaded into a dedicated plugin runtime; can intercept/mutate hooks, register custom tools, slash commands, and status slots.
+- **QuickJS-NG plugins (`hooks/*.js`, `hooks/*.ts`):** Loaded into a dedicated plugin runtime, or into a second one if they come with the project; can intercept/mutate hooks, register custom tools, slash commands, and status slots.
 - **External JSON hooks (`hooks.json`):** Executed with event JSON on stdin and JSON decisions on stdout (exit code `2` blocks). Supports pipe-separated glob `matcher`, `timeoutMs`, and `failClosed`.
 - **Hooks in Claude Code's format:** `parse_hooks_json()` turns both formats into the same `ShellHookSpec`, and `HookEngine::fire()` runs both. For Claude Code's, `claude_code.cpp` translates in between: `claude_code_input()` makes the input with its names for tools and parameters, or leaves the hook out if its `matcher` or `if` is about something else, and `claude_code_args()` turns a rewritten input back into arguments for the tool.
 - **One set of names:** `usual_tool_args()` gives the arguments of a call their documented names before any hook sees them, because the tools also take others.

@@ -232,7 +232,7 @@ The answer is a JSON object on `stdout`, or what the handler returns. A hook tha
 
 ### 1. In-Process JS/TS Plugins (`hooks/*.ts`, `hooks/*.js`)
 
-Plugins load into a dedicated QuickJS-NG runtime (separate from ephemeral `code_exec` sandboxes). In TypeScript, they can use [the same types as a script](TOOLS_AND_SAFETY.md#code-mode-tool_search--code_exec):
+Your plugins share a QuickJS-NG runtime, which is separate from `code_exec`. Those of a project have another one. So they can't reach what belongs to yours, and if both register a tool or a command with the same name, yours counts. In TypeScript, plugins can use [the same types as a script](TOOLS_AND_SAFETY.md#code-mode-tool_search--code_exec):
 
 ```ts
 export default function (agent) {
@@ -259,7 +259,7 @@ Plugins can:
 
 A plugin may compute for 10 seconds when an event fires, and for 30 seconds in a tool or a command. The time in which it waits for an MCP server [doesn't count](#how-long-a-call-may-take). **Esc** ends a plugin at once. A call, prompt or subagent that its hook was asked about doesn't go ahead then. Only `PostToolUse` plugins have 2 more seconds, because they may want to change the output of the call. If that isn't enough, the output is left out, and the model reads that instead.
 
-All plugins together can use 256 MiB of memory. A call that needs more ends with an error that says so.
+Your plugins can use 256 MiB of memory together, and those of a project another 256 MiB. A call that needs more ends with an error that says so.
 
 ### 2. External JSON Hooks (`hooks.json`)
 
@@ -354,7 +354,7 @@ Proteus reports a hook that doesn't work once per session: on stderr, as a `warn
 
 - **Failures of a hook in `hooks.json`:** it can't start, ends with another exit code than `0` and `2`, takes longer than `"timeoutMs"` (or `"timeout"` in Claude Code's format), or gives an answer that Proteus can't read. If that is the time limit of all your hooks on Windows, PowerShell may take that long to start. Then set a higher `"timeoutMs"`, or start the program without a shell.
 - **Failures of a plugin's handler:** it throws an error, takes longer than 10 seconds, waits for something that never happens, or gives an answer that Proteus can't read.
-- **What follows:** Proteus goes on without that hook, and all others still run. Only a plugin that fails at `PreToolUse` refuses the call, and the message says that this isn't a decision of the plugin. That is different from `hooks.json`, where a hook runs in a process of its own: plugins share their memory, so one that guards something can fail because of another one. `{ failClosed: false }` in its `agent.on` switches this off. What it has answered before it failed counts, except for an `allow`. If the answer may be a refusal or a changed call, but can't be read, Proteus refuses the call.
+- **What follows:** Proteus goes on without that hook, and all others still run. Only a plugin that fails at `PreToolUse` refuses the call, and the message says that this isn't a decision of the plugin. That is different from `hooks.json`, where a hook runs in a process of its own: your plugins share their memory, so one that guards something can fail because of another one. `{ failClosed: false }` in its `agent.on` switches this off. What it has answered before it failed counts, except for an `allow`. If the answer may be a refusal or a changed call, but can't be read, Proteus refuses the call.
 - **Strict hooks:** every failure refuses what the hook was asked about. Use this for hooks that guard something. In `hooks.json`, it is `"failClosed": true`, and then an answer that is neither empty nor JSON is a failure, too. In Claude Code's format, it is `"onFailure": "block"`. In a plugin, it is an option of `agent.on`. At `PreToolUse`, a plugin is strict unless it says `false`:
 
   ```ts

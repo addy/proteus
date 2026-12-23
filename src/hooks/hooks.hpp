@@ -117,6 +117,7 @@ struct PluginCommandInfo {
     std::string name;
     std::string description;
     std::string plugin_name;
+    bool of_project = true;  // the plugin comes with the project
 };
 
 struct LoadedPluginInfo {
@@ -131,7 +132,11 @@ struct PluginHandler {
     std::string event_name;  // as the plugin has written it
     HookEventName event{};
     std::optional<bool> fail_closed{};  // what the plugin has said about it
-    Layer layer = Layer::Project;
+    bool of_project = true;             // the plugin comes with the project
+};
+
+struct PluginTool : ToolSpec {
+    bool of_project = true;
 };
 
 // What plugins and hooks.json files have registered. A plugin can run for a while, and the TUI draws meanwhile. So this has
@@ -139,7 +144,7 @@ struct PluginHandler {
 struct RegisteredHooks {
     std::mutex mu;
     std::map<std::string, std::string> status_slots;
-    std::vector<ToolSpec> plugin_tools;
+    std::vector<PluginTool> plugin_tools;
     std::vector<PluginCommandInfo> plugin_commands;
     std::vector<PluginHandler> handlers;  // in the order in which they run
     std::vector<ShellHookSpec> shell_hooks;
@@ -233,9 +238,12 @@ public:
     bool has_tool_hooks() const;
 
 private:
-    Status ensure_js_runtime_locked();
-    // Calls a function of the plugins' runtime with two texts, and returns its answer.
-    Result<std::string> call_js_locked(const char* function,
+    // The plugins of a project have a runtime of their own. So they can't reach what belongs to those of the user.
+    Impl*& plugins_locked(bool of_project) { return of_project ? project_plugins_ : own_plugins_; }
+    Status ensure_js_runtime_locked(bool of_project);
+    // Calls a function in the runtime of these plugins with two texts, and returns its answer.
+    Result<std::string> call_js_locked(Impl* plugins,
+                                       const char* function,
                                        const std::string& first,
                                        const std::string& second,
                                        int limit_ms,
@@ -248,9 +256,10 @@ private:
                            const std::string& way_out = "") const;
 
     McpManager* mcp_ = nullptr;
-    std::mutex mu_;  // the plugins' runtime, for as long as one of them runs
+    std::mutex mu_;  // the plugins' runtimes, for as long as one of them runs
     mutable std::mutex materialize_mu_;
-    Impl* impl_ = nullptr;
+    Impl* own_plugins_ = nullptr;
+    Impl* project_plugins_ = nullptr;
     mutable RegisteredHooks registered_;
     int event_limit_ms_ = 10000;
     int tool_limit_ms_ = 30000;
