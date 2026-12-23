@@ -4729,6 +4729,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 unanswered.prompts.push_back(std::move(*added));
                 from_user = true;
             }
+            if (stopped_by_hook()) return Result<TurnSummary>::Ok(turn_track_guard.finish());
         }
 
         ++total_requests_;
@@ -4861,6 +4862,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                     if (cbs.should_cancel && cbs.should_cancel()) {
                         return Result<TurnSummary>::Err("Cancelled by user");
                     }
+                    if (stopped_by_hook()) return Result<TurnSummary>::Ok(turn_track_guard.finish());
                     if (res.ok() && !res.value->summary_text.empty()) {
                         --turn;
                         continue;

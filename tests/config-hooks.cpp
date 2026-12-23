@@ -1848,6 +1848,43 @@ TEST(hooks_can_end_a_turn_at_any_call) {
     CHECK_CASE(problem.kind == "stopped_by_hook" && server.count() == 2, problem.kind + " " + problem.message + ", " + std::to_string(server.count()) + " requests");
 }
 
+// Between two requests, too. Then the second one isn't sent.
+TEST(hooks_can_end_a_turn_before_the_next_request) {
+    const std::vector<std::string> stop = {"--answer", "0", R"({"continue": false, "stopReason": "Enough."})"};
+    // With a message that the user has written meanwhile
+    {
+        ScriptedServer server([](const std::string&, const std::string& body) {
+            return has(body, "call_1") ? chat_text("Done.") : chat_tools({{"call_1", "glob", R"({"pattern":"*"})"}});
+        });
+        AgentRig rig("proteus_hook_stops_message", server.url());
+        const auto agent = rig.agent();
+        proteus::AgentCallbacks cbs;
+        cbs.next_prompt = [&]() -> std::optional<proteus::Prompt> {
+            if (agent->messages().size() != 3) return std::nullopt;
+            add_hook(rig.hooks, {"UserPromptSubmit", stop});
+            return proteus::Prompt{"And the tests?", {}};
+        };
+        const auto problem = proteus::turn_problem(agent->run_turn("go", cbs));
+        CHECK_CASE(problem.kind == "stopped_by_hook" && has(problem.message, "Enough.") && server.count() == 1,
+                   "message: " + problem.kind + " " + problem.message + ", " + std::to_string(server.count()) + " requests");
+    }
+    // When the conversation was too long for the model, and is compacted
+    std::atomic<bool> too_long{false};
+    ScriptedServer server([&](const std::string&, const std::string&) {
+        if (!too_long.exchange(false)) return chat_text("ok");
+        const std::string error = R"({"error":{"message":"prompt is too long: 210000 tokens > 200000 maximum"}})";
+        return "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(error.size()) + "\r\nConnection: close\r\n\r\n" + error;
+    });
+    AgentRig rig("proteus_hook_stops_long", server.url());
+    const auto agent = rig.agent();
+    for (const char* prompt : {"one", "two", "three", "four"}) EXPECT_TRUE(agent->run_turn(prompt, {}).ok());
+    add_hook(rig.hooks, {"SessionStart", stop, true, "compact"});
+    too_long = true;
+    const auto problem = proteus::turn_problem(agent->run_turn("five", {}));
+    CHECK_CASE(problem.kind == "stopped_by_hook" && has(problem.message, "Enough.") && server.count() == 6,  // the refused one, and the summary
+               "too long: " + problem.kind + " " + problem.message + ", " + std::to_string(server.count()) + " requests");
+}
+
 TEST(hooks_can_prevent_a_compaction) {
     ScriptedServer server([](const std::string&, const std::string&) { return chat_text("ok"); });
     AgentRig rig("proteus_hook_compact", server.url());
