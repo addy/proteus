@@ -384,6 +384,7 @@ void OverlayFS::update_project_snapshot(const std::string& rel_path,
                                         std::optional<std::string> content) const {
     if (project_source_ != ProjectSource::Snapshot) return;
     std::lock_guard<std::mutex> lk(snapshot_->mu);
+    snapshot_->unread.erase(overlay_file_key(rel_path));  // either it is gone, or its content is known now
     if (content) {
         snapshot_->files[overlay_file_key(rel_path)] = {rel_path, std::move(*content)};
     } else {
