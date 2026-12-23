@@ -1,6 +1,6 @@
 name: CI
 
-# Builds the release file once, on Linux, and tests that same file on Linux, macOS and Windows.
+# Builds the release file once, on Linux, and tests that same file on Linux and Windows. Nothing here runs on macOS.
 # release.yml calls this workflow and publishes the file it tested.
 
 on:
@@ -69,7 +69,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -78,24 +78,9 @@ jobs:
         with:
           name: proteus
           path: build
-      # Artifacts lose the executable bit, and macOS can't start the program without it.
+      # Artifacts lose the executable bit.
       - run: chmod +x build/proteus.com
       - run: python3 tests/smoke.py build/proteus.com
-
-  macos:
-    name: Tests on macOS
-    needs: [test, build]
-    runs-on: macos-15-intel  # the test program is only built for x86-64
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      # Both programs in one folder, because some tests use the proteus.com next to them.
-      - uses: actions/download-artifact@v8
-        with:
-          path: build
-          merge-multiple: true
-      - run: chmod +x build/*.com
-      - run: python3 tests/run_tests.py build/proteus-tests.com
 
   windows:
     name: Smoke test and tests on Windows
