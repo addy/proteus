@@ -790,6 +790,25 @@ TrustAnswer trust_answer_for(const ProjectIdentity& project, const ProjectFolder
     return a;
 }
 
+// An effect without what it has to do with the user's own settings, which can change while the project stays the same.
+std::string trust_own_part(const std::string& effect) {
+    const std::string mine = ", instead of your server of that name";
+    if (effect.starts_with(std::string(kTrustServers) + ": ") && effect.ends_with(mine)) return effect.substr(0, effect.size() - mine.size());
+    return effect.starts_with(std::string(kTrustChanges) + ": ") ? effect.substr(0, effect.rfind(" instead of ")) : effect;
+}
+
+// Marks what the question didn't show when the user gave this answer. Returns whether there is something.
+bool trust_mark_new(std::vector<ProjectEffect>& effects, const TrustAnswer& answer) {
+    std::set<std::string> shown;
+    for (const auto& e : answer.effects) shown.insert(trust_own_part(e));
+    bool any = false;
+    for (auto& e : effects) {
+        e.is_new = !shown.count(trust_own_part(e.group + ": " + e.text));
+        any = any || (e.is_new && e.group != kTrustOther);  // that isn't something that it does
+    }
+    return any;
+}
+
 // The newest answer for exactly these files, or null. last is the answer to compare with otherwise,
 // from this very folder rather than from another worktree.
 const TrustAnswer* trust_find(const TrustFile& saved, const ProjectIdentity& project,
@@ -921,6 +940,14 @@ ProjectTrustResult apply_project_trust(OverlayFS& overlay, const ProjectTrustOpt
     // the newest one for this project counts.
     const bool nothing_to_ask = folder.hashes.empty() && folder.complete;
     if (nothing_to_ask && !answer) answer = last;
+    // Another version may find more in the same files, for example hooks that the older one didn't know. The user's own
+    // settings can also give them another meaning.
+    bool does_more = false;
+    if (answer && answer->trusted && !nothing_to_ask && !options.trust_for_this_run) {
+        auto effects = describe_project(overlay, folder);
+        does_more = trust_mark_new(effects, *answer);
+        if (does_more) last = std::exchange(answer, nullptr);
+    }
     if (options.trust_for_this_run || (answer && answer->trusted)) {
         overlay.use_project_snapshot(folder.contents, /*trusted=*/true, trust_unread(folder));
         out.status = answer && answer->trusted ? "trusted" : "trusted for this run";
@@ -937,6 +964,7 @@ ProjectTrustResult apply_project_trust(OverlayFS& overlay, const ProjectTrustOpt
     std::string why = left_out           ? kTrustLeftOut
                       : !folder.complete ? kTrustTooBig
                       : !last            ? "it isn't trusted yet"
+                      : does_more        ? "it does more than you were shown when you trusted it"
                       : last->trusted    ? "it changed since you trusted it"
                                          : "it changed since you left it out";
     std::string save_problem;
@@ -947,9 +975,10 @@ ProjectTrustResult apply_project_trust(OverlayFS& overlay, const ProjectTrustOpt
         q.effects = describe_project(overlay, folder);
         q.changes = changes;
         if (last) {
-            q.reason = last->trusted ? "It changed since you trusted it." : "It changed since you left it out.";
-            const std::set<std::string> before(last->effects.begin(), last->effects.end());
-            for (auto& e : q.effects) e.is_new = !before.count(e.group + ": " + e.text);
+            q.reason = does_more       ? "Its files haven't changed, but it does more than you were shown when you trusted it."
+                       : last->trusted ? "It changed since you trusted it."
+                                       : "It changed since you left it out.";
+            (void)trust_mark_new(q.effects, *last);
         } else {
             q.reason = "It came with the project, and Proteus hasn't used it before.";
         }

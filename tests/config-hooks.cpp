@@ -1946,4 +1946,54 @@ TEST(links_to_files_lead_to_skills_too) {
     EXPECT_TRUE(changes.size() == 1 && has(changes[0], "skills/lint/lib.sh"));
 }
 
+// An answer is about what the question has shown. A later version can find more in the same files.
+TEST(an_answer_covers_only_what_was_shown) {
+    const std::string base = make_temp_dir("proteus_answer_covers"), dir = base + "/work/.proteus", user = base + "/user";
+    for (const auto& folder : {dir, user}) (void)proteus::ensure_dir_recursive(folder);
+    write_file_str(dir + "/hooks.json", R"({"hooks": {"PreToolUse": [{"command": "first-hook"}, {"command": "second-hook"}]}})");
+    write_file_str(dir + "/config.json", R"({"max_turns": 7})");
+    std::optional<proteus::ProjectQuestion> asked;
+    const auto start = [&](bool can_ask) {
+        asked.reset();
+        proteus::OverlayFS overlay("", user, dir);
+        overlay.withhold_project();
+        proteus::ProjectTrustOptions options;
+        if (can_ask) options.ask = [&](const proteus::ProjectQuestion& question) {
+            asked = question;
+            return proteus::ProjectAnswer::Trust;
+        };
+        return proteus::apply_project_trust(overlay, options);
+    };
+    EXPECT_TRUE(start(true).status == "trusted" && asked);
+    EXPECT_TRUE(start(true).status == "trusted" && !asked);
+    // What the user has changed doesn't matter, as long as the project does the same.
+    write_file_str(user + "/config.json", R"({"max_turns": 5})");
+    EXPECT_TRUE(start(true).status == "trusted" && !asked);
+
+    std::string saved = read_file_str(user + "/trust.json");
+    const std::string second = "\"Runs: On PreToolUse: second-hook\"";
+    const size_t at = saved.find("," + second);
+    EXPECT_TRUE(at != std::string::npos);
+    if (at == std::string::npos) return;
+    saved.erase(at, second.size() + 1);
+    write_file_str(user + "/trust.json", saved);
+    // Scripts go on without the folder and say why.
+    const auto left_out = start(false);
+    CHECK_CASE(left_out.status == "not trusted: it does more than you were shown when you trusted it" && has(left_out.notice, "--trust-project"), left_out.status + "; " + left_out.notice);
+    EXPECT_TRUE(start(true).status == "trusted" && asked);
+    if (!asked) return;
+    EXPECT_EQ(asked->reason, std::string("Its files haven't changed, but it does more than you were shown when you trusted it."));
+    std::string news;
+    for (const auto& effect : asked->effects) news += effect.is_new ? effect.text + ";" : "";
+    EXPECT_EQ(news, std::string("On PreToolUse: second-hook;"));
+    EXPECT_TRUE(start(true).status == "trusted" && !asked);
+
+    // Now it matters: before, both wanted the same.
+    write_file_str(user + "/config.json", R"({"max_turns": 7})");
+    write_file_str(dir + "/config.json", R"({"max_turns": 7, "finish_gate": true})");
+    EXPECT_TRUE(start(true).status == "trusted" && asked);
+    write_file_str(user + "/config.json", R"({"max_turns": 5})");
+    EXPECT_TRUE(start(true).status == "trusted" && asked);
+}
+
 }  // namespace
