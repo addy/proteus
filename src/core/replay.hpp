@@ -11,10 +11,14 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace proteus {
+
+// In the reason why a call was refused: the subagent has a list of tools, and this one isn't on it.
+constexpr std::string_view kNotOnToolList = "' isn't available to this subagent.";
 
 struct ReplayStepResult {
     size_t index = 0;

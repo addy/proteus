@@ -3276,7 +3276,7 @@ std::string AgentLoop::why_unavailable(const std::string& tool_name, const std::
     if (is_in(cfg_.disabled_tools)) return "Tool '" + tool_name + "' is disabled.";
     const auto& allowed = cfg_.allowed_tools;
     if (caller != Caller::Model || allowed.empty() || is_in(allowed)) return "";
-    return "Tool '" + tool_name + "' isn't available to this subagent. It has " + prefix_tool_names(allowed) + ".";
+    return "Tool '" + tool_name + std::string(kNotOnToolList) + " It has " + prefix_tool_names(allowed) + ".";
 }
 
 std::string AgentLoop::why_no_files(const std::string& tool, Caller caller) const {
@@ -3305,7 +3305,22 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         hook_name = "promoted:" + tool_name;
     }
 
-    if (std::string why = why_unavailable(tool_name, hook_name, caller); !why.empty()) return {std::move(why), true, "", "deny"};
+    const auto refuse = [&](std::string why) {
+        if (store_ && store_->is_open() && !session_id_.empty()) {
+            ToolAuditRecord aud;
+            aud.session_id = session_id_;
+            aud.parent_call_id = parent_call_id;
+            aud.tool_name = hook_name;
+            aud.args_json = effective_args;
+            aud.decision = "deny";
+            aud.duration_ms = unix_now_ms() - t0;
+            aud.result_summary = why;
+            aud.is_error = true;
+            (void)store_->log_tool_audit(aud);
+        }
+        return ToolExecutionResult{std::move(why), true, "", "deny"};
+    };
+    if (std::string why = why_unavailable(tool_name, hook_name, caller); !why.empty()) return refuse(std::move(why));
 
     // Resolve effective cwd for shell tool so PreToolUse / PostToolUse hooks inspect the real execution dir.
     std::string hook_cwd = cfg_.workspace_dir;
@@ -3330,22 +3345,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             args_changed = *ho.updated_input != effective_args;
             effective_args = *ho.updated_input;
         }
-        if (ho.action == HookAction::Deny) {
-            ToolExecutionResult denied{"Blocked by PreToolUse hook: " + ho.reason, true, "", "deny"};
-            if (store_ && store_->is_open() && !session_id_.empty()) {
-                ToolAuditRecord aud;
-                aud.session_id = session_id_;
-                aud.parent_call_id = parent_call_id;
-                aud.tool_name = hook_name;
-                aud.args_json = effective_args;
-                aud.decision = "deny";
-                aud.duration_ms = unix_now_ms() - t0;
-                aud.result_summary = denied.output;
-                aud.is_error = true;
-                (void)store_->log_tool_audit(aud);
-            }
-            return denied;
-        }
+        if (ho.action == HookAction::Deny) return refuse("Blocked by PreToolUse hook: " + ho.reason);
         // The hook may have had no time for its decision.
         if (ends_soon() || (should_cancel && should_cancel())) return {"Error: Cancelled before the call", true, "", "deny"};
         if (ho.action == HookAction::Ask) {
