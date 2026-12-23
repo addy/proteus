@@ -55,8 +55,8 @@ public:
         own_folder_ = real_path(user_config_dir()).path;
         // Files that may hold secrets are passed over, unless the user agreed to search this very folder.
         if (rt.permissions) {
-            rules_ = rt.permissions->file_rules(reads ? "grep" : "glob", base_, true);
-            name_rules_ = reads && rules_.any() ? rt.permissions->file_rules("glob", base_) : rules_;
+            rules_ = rt.permissions->file_rules(reads ? "grep" : "glob", base_, true, rt.workspace_dir);
+            name_rules_ = reads && rules_.any() ? rt.permissions->file_rules("glob", base_, false, rt.workspace_dir) : rules_;
         }
         const bool secret = is_secret("");
         skip_secrets_ = rt.exclude_sensitive_files || (reads && !secret);
@@ -143,6 +143,7 @@ public:
                 return true;
             };
         }
+        if (name_rules_.any()) options.may_name = [this](const std::string& rel) { return may_name(rel); };
         if (rules_.any()) {
             options.skip = [this, skip = std::move(options.skip)](const std::string& rel, bool is_folder) {
                 return leave_out(rel, is_folder) || (skip && skip(rel, is_folder));

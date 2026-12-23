@@ -859,12 +859,13 @@ static bool try_read_dir_instruction(const std::string& dir,
                                      const std::string& boundary_root,
                                      Layer layer,
                                      size_t& total_bytes,
-                                     std::vector<OverlayFile>& out) {
+                                     std::vector<OverlayFile>& out,
+                                     const OverlayFS::MayRead& may_read = {}) {
     if (dir.empty() || total_bytes >= kMaxInstructionTotalBytes) return false;
     const char* names[] = {"AGENTS.md", "CLAUDE.md"};
     for (const char* fname : names) {
         std::string full = join_path(dir, fname);
-        if (!is_safe_regular_file(full, boundary_root)) continue;
+        if (!is_safe_regular_file(full, boundary_root) || (may_read && !may_read(full))) continue;
         auto raw = OverlayFS::read_raw_file(full);
         if (!raw.ok()) continue;
         std::string text = trim(to_valid_utf8(std::move(*raw.value)));
@@ -903,7 +904,7 @@ static std::string find_git_root_for(const std::string& start_dir) {
 
 }  // namespace
 
-std::vector<OverlayFile> OverlayFS::load_instruction_files(const std::string& workspace_dir) const {
+std::vector<OverlayFile> OverlayFS::load_instruction_files(const std::string& workspace_dir, const MayRead& may_read) const {
     std::vector<OverlayFile> out;
     size_t total_bytes = 0;
 
@@ -936,7 +937,7 @@ std::vector<OverlayFile> OverlayFS::load_instruction_files(const std::string& wo
     }
 
     for (const auto& dir : chain) {
-        (void)try_read_dir_instruction(dir, root, Layer::Project, total_bytes, out);
+        (void)try_read_dir_instruction(dir, root, Layer::Project, total_bytes, out, may_read);
     }
     return out;
 }
@@ -944,7 +945,8 @@ std::vector<OverlayFile> OverlayFS::load_instruction_files(const std::string& wo
 std::vector<OverlayFile> OverlayFS::find_subdir_instruction_files(
     const std::string& workspace_dir,
     const std::string& touched_path,
-    std::set<std::string>& already_loaded_dirs) const {
+    std::set<std::string>& already_loaded_dirs,
+    const MayRead& may_read) const {
     std::vector<OverlayFile> out;
     if (workspace_dir.empty() || touched_path.empty()) return out;
 
@@ -976,7 +978,7 @@ std::vector<OverlayFile> OverlayFS::find_subdir_instruction_files(
     size_t total_bytes = 0;
     for (const auto& sd : subdirs) {
         already_loaded_dirs.insert(sd);
-        (void)try_read_dir_instruction(sd, ws, Layer::Project, total_bytes, out);
+        (void)try_read_dir_instruction(sd, ws, Layer::Project, total_bytes, out, may_read);
     }
     return out;
 }

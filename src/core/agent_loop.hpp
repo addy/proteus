@@ -10,6 +10,7 @@
 #include "mcp/mcp_client.hpp"
 #include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
+#include "security/file_rules.hpp"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
 #include "tools/feedback.hpp"

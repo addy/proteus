@@ -139,6 +139,7 @@ struct WatchRequest {
     int64_t timeout_ms = 0;
     WatchTriggerSpec trigger;
     FileWatchLimits file_limits;
+    NameRules name_rules;      // which files a file watcher may name; without them, all
     std::function<bool()> should_cancel;  // asked while a file watcher looks at its files for the first time
 };
 

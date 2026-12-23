@@ -664,6 +664,10 @@ bool McpServer::can_work(const std::string& name) const {
     return !permissions_ || permissions_->can_allow(name);
 }
 
+bool McpServer::may_show(Layer layer, const std::string& path) const {
+    return layer != Layer::Project || !permissions_ || permissions_->may_show(path, opts_.workspace_dir);
+}
+
 std::string McpServer::start_notice() const {
     if (!permissions_ || permissions_->yolo()) return "";
     std::string names;
@@ -1060,7 +1064,8 @@ std::string McpServer::handle_resources_list(std::string_view id_json) {
         auto skills = overlay_->list_skills();
         for (const auto& s : skills) {
             if (!mcpsrv::mcpsrv_is_safe_overlay_resource(overlay_, opts_.workspace_dir, s.layer,
-                                                         s.skill_md_path)) {
+                                                         s.skill_md_path) ||
+                !may_show(s.layer, s.skill_md_path)) {
                 continue;
             }
             std::string uri = "proteus://skill/" + s.name;
@@ -1124,7 +1129,8 @@ std::string McpServer::handle_resources_read(std::string_view id_json, yyjson_va
             for (const auto& f : files) {
                 if (!mcpsrv::mcpsrv_is_safe_overlay_resource(overlay_, opts_.workspace_dir,
                                                              f.layer, f.resolved_path,
-                                                             /*is_instruction=*/true)) {
+                                                             /*is_instruction=*/true) ||
+                    !may_show(f.layer, f.resolved_path)) {
                     continue;
                 }
                 if (!text.empty()) text += "\n\n---\n\n";
@@ -1138,7 +1144,8 @@ std::string McpServer::handle_resources_read(std::string_view id_json, yyjson_va
             for (const auto& s : skills) {
                 if (s.name == skill_name) {
                     if (!mcpsrv::mcpsrv_is_safe_overlay_resource(overlay_, opts_.workspace_dir,
-                                                                 s.layer, s.skill_md_path)) {
+                                                                 s.layer, s.skill_md_path) ||
+                        !may_show(s.layer, s.skill_md_path)) {
                         break;
                     }
                     mime = "text/markdown";

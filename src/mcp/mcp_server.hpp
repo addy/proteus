@@ -77,6 +77,8 @@ private:
     std::vector<ToolSpec> exposed_tool_specs(bool also_useless = false) const;
     bool is_tool_exposed(std::string_view name) const;
     bool can_work(const std::string& name) const;
+    // Whether the rules let `read` show a file that a resource consists of. Only files of the project have rules.
+    bool may_show(Layer layer, const std::string& path) const;
     ToolExecutionResult dispatch_tool(const std::string& name,
                                       const std::string& args_json,
                                       const std::string& parent_call_id);

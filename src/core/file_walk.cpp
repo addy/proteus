@@ -176,7 +176,8 @@ private:
     bool enter(const std::string& path, const Entry& entry, int depth, bool only_tracked) {
         const bool ignored = only_tracked || is_ignored(path, true);
         if ((ignored || (names_count_ && is_folder_without_sources(entry.name))) && !is_tracked(path)) {
-            ++report_.ignored_folders[entry.name];
+            const bool named = !options_.may_name || options_.may_name(path.substr(start_below(folder_)));
+            ++report_.ignored_folders[named ? entry.name : ""];
             return true;
         }
         if (entry.may_be_junction && is_junction(path)) {
@@ -266,7 +267,7 @@ std::vector<std::string> ignored_in_words(const FileWalkReport& report) {
     std::vector<std::pair<size_t, std::string>> by_count;
     size_t folders = 0;
     for (const auto& [name, count] : report.ignored_folders) {
-        by_count.emplace_back(count, name);
+        if (!name.empty()) by_count.emplace_back(count, name);
         folders += count;
     }
     std::stable_sort(by_count.begin(), by_count.end(),
@@ -275,7 +276,7 @@ std::vector<std::string> ignored_in_words(const FileWalkReport& report) {
     for (auto& [count, name] : by_count) names.push_back(std::move(name));
     std::vector<std::string> out;
     if (folders > 0) {
-        out.push_back(number_of(folders, "ignored folder", "ignored folders") + " (" + some_names(names, 3) + ")");
+        out.push_back(number_of(folders, "ignored folder", "ignored folders") + (names.empty() ? "" : " (" + some_names(names, 3) + ")"));
     }
     if (report.ignored_files > 0) out.push_back(number_of(report.ignored_files, "ignored file", "ignored files"));
     return out;

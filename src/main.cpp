@@ -2421,6 +2421,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
             wopts.watch_req.kind = proteus::WatcherKind::FileChange;
             wopts.watch_req.target = watch_file;
             wopts.watch_req.pattern = watch_glob;
+            wopts.watch_req.name_rules = proteus::name_rules(perms, workspace);
             wopts.watch_req.repeat = (watch_max_triggers != 1);
             wopts.watch_req.max_triggers = (watch_max_triggers > 0) ? watch_max_triggers : 50;
             wopts.watch_req.interval_ms = 500;

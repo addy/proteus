@@ -1538,7 +1538,7 @@ void ReadLedger::record_harness_write(const std::string& abs_path, const std::st
 }
 
 std::vector<std::string> ReadLedger::detect_stale_reads() {
-    auto deltas = detect_stale_read_deltas_impl(UnifiedDiffOptions{}, 0, /*credit_clean_diffs=*/false);
+    auto deltas = detect_stale_read_deltas_impl(UnifiedDiffOptions{}, 0, /*credit_clean_diffs=*/false, {});
     std::vector<std::string> stale;
     stale.reserve(deltas.size());
     for (auto& d : deltas) stale.push_back(std::move(d.abs_path));
@@ -1546,13 +1546,15 @@ std::vector<std::string> ReadLedger::detect_stale_reads() {
 }
 
 std::vector<StaleReadDelta> ReadLedger::detect_stale_read_deltas(const UnifiedDiffOptions& opts,
-                                                                 size_t max_total_bytes) {
-    return detect_stale_read_deltas_impl(opts, max_total_bytes, /*credit_clean_diffs=*/true);
+                                                                 size_t max_total_bytes,
+                                                                 const std::function<bool(const std::string&)>& may_show) {
+    return detect_stale_read_deltas_impl(opts, max_total_bytes, /*credit_clean_diffs=*/true, may_show);
 }
 
 std::vector<StaleReadDelta> ReadLedger::detect_stale_read_deltas_impl(const UnifiedDiffOptions& opts,
                                                                       size_t max_total_bytes,
-                                                                      bool credit_clean_diffs) {
+                                                                      bool credit_clean_diffs,
+                                                                      const std::function<bool(const std::string&)>& may_show) {
     std::vector<StaleReadDelta> deltas;
     size_t emitted_diff_bytes = 0;
     std::lock_guard<std::mutex> lk(mu_);
@@ -1597,7 +1599,7 @@ std::vector<StaleReadDelta> ReadLedger::detect_stale_read_deltas_impl(const Unif
         d.abs_path = path;
         d.snapshot_available = e.snapshot.valid;
 
-        if (!credit_clean_diffs || !e.full_read || !e.snapshot.valid) {
+        if (!credit_clean_diffs || !e.full_read || !e.snapshot.valid || (may_show && !may_show(path))) {
             clear_entry_snapshot_locked(e);
             e.reported_stale_stamp = cur;
             e.reported_deleted = false;
@@ -1957,7 +1959,8 @@ SyntaxCheckOutcome SyntaxChecker::check_file(const std::string& workspace_dir,
 }
 
 std::string SyntaxChecker::check_and_format_note(const std::string& workspace_dir,
-                                                 const std::string& abs_path) {
+                                                 const std::string& abs_path,
+                                                 bool may_show) {
     SyntaxCheckOutcome outcome = check_file(workspace_dir, abs_path);
     if (!outcome.ran) return "";
 
@@ -1971,8 +1974,8 @@ std::string SyntaxChecker::check_and_format_note(const std::string& workspace_di
 
     if (!outcome.passed) {
         active_failures_[norm] = outcome.checker;
-        return "Syntax check failed (" + outcome.checker + ") on " + disp + ":\n" +
-               outcome.diagnostic;
+        const std::string failed = "Syntax check failed (" + outcome.checker + ") on " + disp;
+        return failed + (may_show ? ":\n" + outcome.diagnostic : ". The details aren't shown, because a rule for `read` covers this file.");
     }
     auto it = active_failures_.find(norm);
     if (it != active_failures_.end()) {

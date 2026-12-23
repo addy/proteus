@@ -267,6 +267,7 @@ void resolve_file_request(PermissionRequest& req, const std::string& workspace_d
     req.file.resolved = true;
     req.file.requested = req.target;
     req.file.workspace = real_path(workspace_dir).path;
+    req.file.workspace_as_given = workspace_dir;
     req.file.certain = target.certain;
     std::string asked = path_below(workspace_dir, plain_path(req.target));
     if (shell_host_is_windows()) asked = windows_plain_name(asked);
@@ -706,11 +707,15 @@ PermissionRequest PermissionEngine::complete(const PermissionRequest& asked) con
         if (req.shell.kind.empty()) req.shell.kind = default_shell_;
         if (req.shell.workspace_dir.empty()) req.shell.workspace_dir = workspace;
         // Always the rules of this moment, also if the request has been here before.
-        const auto rules = std::make_shared<const FileRules>(file_rules("read", workspace));
+        const auto rules = std::make_shared<const FileRules>(rules_for_command(req));
         req.shell.closed = nullptr;
         if (rules->any()) req.shell.closed = [rules](const std::string& path) { return rules->path(path) != FileRules::Access::Open; };
     }
     return req;
+}
+
+FileRules PermissionEngine::rules_for_command(const PermissionRequest& req) const {
+    return file_rules("read", req.shell.workspace_dir, false, req.shell.workspace_dir);
 }
 
 bool PermissionEngine::only_reads(const PermissionRequest& req) const {
@@ -729,7 +734,7 @@ bool PermissionEngine::changes_nothing(const PermissionRequest& req) const {
 // Whether a command names a file that the policy of a packed program closes to `read`. Then it asks in every mode.
 bool PermissionEngine::names_locked_file(const PermissionRequest& req) const {
     if (!req.shell.closed) return false;
-    const FileRules rules = file_rules("read", req.shell.workspace_dir).only_locked();
+    const FileRules rules = rules_for_command(req).only_locked();
     if (!rules.any()) return false;
     ShellContext ctx = req.shell;
     ctx.closed = [&](const std::string& path) { return rules.path(path) != FileRules::Access::Open; };
@@ -739,7 +744,7 @@ bool PermissionEngine::names_locked_file(const PermissionRequest& req) const {
 // For the question about a command: the first file in it that a rule closes to `read`, and which rule that is.
 std::string PermissionEngine::named_file_with_rule(const PermissionRequest& req) const {
     if (!req.shell.closed) return "";
-    const FileRules rules = file_rules("read", req.shell.workspace_dir);
+    const FileRules rules = rules_for_command(req);
     std::string out;
     ShellContext ctx = req.shell;
     ctx.closed = [&](const std::string& path) {

@@ -79,7 +79,7 @@ std::string WatchedFiles::notes() const {
         const std::string limit = walk_.end == End::OutOfTime
                                       ? "it can look at in " + std::to_string(limits_.max_ms / 1000) + " s"
                                       : std::to_string(limits_.max_files);
-        out += "(watches only the files up to " + *until_ + ", because there are more than " + limit +
+        out += "(watches only " + (names_hidden_ ? "some of the files" : "the files up to " + *until_) + ", because there are more than " + limit +
                ". Name a smaller folder to watch the rest.)\n";
     }
     std::vector<std::string> parts = ignored_in_words(walk_);
@@ -98,12 +98,13 @@ std::string WatchedFiles::notes() const {
     return out;
 }
 
-FileWatch::FileWatch(std::string path, const std::string& pattern, const std::string& workspace, FileWatchLimits limits)
+FileWatch::FileWatch(std::string path, const std::string& pattern, const std::string& workspace, FileWatchLimits limits, NameRules rules)
     : workspace_(file_watch_detail::absolute_path(workspace)),
       path_(file_watch_detail::absolute_path(std::move(path))),
       shown_(path_below(workspace_, path_)),
       filter_(pattern, workspace_),
-      limits_(limits) {
+      limits_(limits),
+      rules_(std::move(rules)) {
     if (path_within(workspace_, path_)) path_ = join_path(workspace_, shown_);  // the same spelling
 }
 
@@ -126,6 +127,9 @@ WatchedFiles FileWatch::look(const std::function<bool()>& should_cancel) const {
             options.deadline_ms = unix_now_ms() + limits_.max_ms;
             options.should_cancel = should_cancel;
             options.links_to_files = true;
+            const FileRules names = rules();
+            found.names_hidden_ = names.any();
+            if (names.any()) options.may_name = [&names](const std::string& rel) { return names.file(rel) == FileRules::Access::Open; };
             options.relevant = [&](const std::string& rel) {
                 last = rel;
                 return filter_.fits(rel, join_path(shown_, rel));
@@ -141,6 +145,14 @@ WatchedFiles FileWatch::look(const std::function<bool()>& should_cancel) const {
         }
     }
     return found;
+}
+
+void FileWatch::hide_names(FileChanges& changes, const FileRules& rules) const {
+    if (!rules.any()) return;
+    for (auto* names : {&changes.created, &changes.modified, &changes.deleted}) {
+        // Whoever watches a single file has named it.
+        changes.unnamed += std::erase_if(*names, [&](const std::string& name) { return name != path_ && rules.file(name) != FileRules::Access::Open; });
+    }
 }
 
 }  // namespace proteus

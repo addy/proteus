@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <span>
@@ -190,8 +191,10 @@ public:
     // Returns stale entries with compact unified diffs against the last-observed snapshot.
     // Updates each entry's snapshot to the newly observed content ONLY when full diff was emitted
     // cleanly (never on truncated/missing snapshots, so write-before-read safety remains strict).
+    // There is no diff of a file for which `may_show` says no.
     std::vector<StaleReadDelta> detect_stale_read_deltas(const UnifiedDiffOptions& opts = {},
-                                                         size_t max_total_bytes = 8192);
+                                                         size_t max_total_bytes = 8192,
+                                                         const std::function<bool(const std::string& path)>& may_show = {});
 
     // Snapshot memory accounting helpers.
     size_t compressed_snapshot_bytes() const;
@@ -233,7 +236,8 @@ private:
 
     std::vector<StaleReadDelta> detect_stale_read_deltas_impl(const UnifiedDiffOptions& opts,
                                                               size_t max_total_bytes,
-                                                              bool credit_clean_diffs);
+                                                              bool credit_clean_diffs,
+                                                              const std::function<bool(const std::string& path)>& may_show);
     void clear_entry_snapshot_locked(Entry& e);
     void set_entry_snapshot_locked(Entry& e, std::string_view content);
     void evict_snapshots_lru_locked();
@@ -257,7 +261,8 @@ public:
     SyntaxCheckOutcome check_file(const std::string& workspace_dir, const std::string& abs_path);
 
     // Runs check_file and returns a concise note ONLY on failure or when clearing a prior failure.
-    std::string check_and_format_note(const std::string& workspace_dir, const std::string& abs_path);
+    // The details can quote the file, so the note has them only if `may_show`.
+    std::string check_and_format_note(const std::string& workspace_dir, const std::string& abs_path, bool may_show = true);
 
     void clear();
 

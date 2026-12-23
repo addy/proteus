@@ -3,6 +3,7 @@
 #include "core/result.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -214,13 +215,16 @@ public:
 
     // Discovers hierarchical AGENTS.md / CLAUDE.md files:
     //   user global (~/.proteus/AGENTS.md) + git root down to workspace_dir (32KB/file, 64KB total).
-    std::vector<OverlayFile> load_instruction_files(const std::string& workspace_dir) const;
+    // Of the project's files, only those for which `may_read` says yes.
+    using MayRead = std::function<bool(const std::string& path)>;
+    std::vector<OverlayFile> load_instruction_files(const std::string& workspace_dir, const MayRead& may_read = {}) const;
 
     // Lazy-loads AGENTS.md / CLAUDE.md in subdirectories deeper than workspace_dir when a file is touched.
     std::vector<OverlayFile> find_subdir_instruction_files(
         const std::string& workspace_dir,
         const std::string& touched_path,
-        std::set<std::string>& already_loaded_dirs) const;
+        std::set<std::string>& already_loaded_dirs,
+        const MayRead& may_read = {}) const;
 
 private:
     std::string zip_root_;
