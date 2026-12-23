@@ -261,17 +261,8 @@ static std::string evaluate_replay_permission(const std::string& workspace_dir,
         std::string target = "session:" + pname;
         PermissionRequest preq{tool_name, target, "Execute promoted micro-tool " + pname, args_json};
         PermissionRequest bare_req{pname, target, "Execute promoted micro-tool " + pname, args_json};
-        bool bare_locked_ask = false;
-        bool bare_explicit_ask = false;
-        PermissionEffect eff = permissions->evaluate(preq);
-        PermissionEffect bare_eff =
-            permissions->evaluate_with_meta(bare_req, &bare_locked_ask, &bare_explicit_ask);
-        if (eff == PermissionEffect::Deny || bare_eff == PermissionEffect::Deny) {
-            return "deny";
-        }
-        const bool no_other_question = eff == PermissionEffect::Allow || hook_allows;
-        const bool ask_for_bare = bare_eff == PermissionEffect::Ask && (bare_locked_ask || (bare_explicit_ask && no_other_question));
-        return decide(ask_for_bare ? bare_req : preq);
+        const PermissionRequest* const counts = permissions->for_promoted_tool(preq, bare_req, hook_allows);
+        return counts ? decide(*counts) : "deny";
     }
 
     if (tool_name == "tool:promote") {

@@ -871,6 +871,18 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& a
     return PermissionEffect::Ask;
 }
 
+const PermissionRequest* PermissionEngine::for_promoted_tool(const PermissionRequest& full, const PermissionRequest& bare, bool hook_allows) const {
+    bool always_asks = false, bare_always_asks = false, bare_rule_asks = false;
+    const PermissionEffect effect = evaluate_with_meta(full, &always_asks);
+    const PermissionEffect bare_effect = evaluate_with_meta(bare, &bare_always_asks, &bare_rule_asks);
+    if (effect == PermissionEffect::Deny || bare_effect == PermissionEffect::Deny) return nullptr;
+    // Nothing answers the question of a locked rule in advance, so that one comes first.
+    if (always_asks || bare_effect != PermissionEffect::Ask) return &full;
+    // A rule for the bare name counts, too, if nothing else would ask.
+    const bool no_other_question = effect == PermissionEffect::Allow || hook_allows;
+    return bare_always_asks || (bare_rule_asks && no_other_question) ? &bare : &full;
+}
+
 bool PermissionEngine::allows_at_once(const PermissionRequest& req) const {
     bool always_asks = false;
     const PermissionEffect effect = evaluate_with_meta(req, &always_asks);

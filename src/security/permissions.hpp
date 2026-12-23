@@ -273,6 +273,10 @@ public:
                                         bool* locked_ask_out,
                                         bool* explicit_ask_out = nullptr) const;
 
+    // Rules can name a promoted tool in two ways: "promoted:name" and "name". Returns the one of these two requests that
+    // check() has to decide, or null if a rule denies one of them.
+    const PermissionRequest* for_promoted_tool(const PermissionRequest& full, const PermissionRequest& bare, bool hook_allows) const;
+
     // Whether check() would allow it without asking anybody.
     bool allows_at_once(const PermissionRequest& req) const;
 
