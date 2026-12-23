@@ -79,7 +79,8 @@ struct SandboxState {
     bool count_server_time = false;
     size_t max_output_bytes = 49152;
     const std::function<bool()>* should_cancel = nullptr;
-    std::function<bool()> is_over;  // cancelled, or out of time
+    std::function<bool()> is_over;  // cancelled, out of time or stopped
+    std::atomic<bool> stopped{false};  // the script goes on no more, so its calls have to end, too
     std::atomic<bool> cancelled{false};
     std::atomic<bool> timed_out{false};
     std::atomic<int> nested_calls{0};
@@ -317,13 +318,13 @@ int64_t only_waits_since(const SandboxState& st) {
     return since;
 }
 
-// For the model: which calls haven't ended yet
-std::string list_open_calls(const SandboxState& st) {
-    const auto list = [](const auto& calls) {
+// For the model: which calls haven't ended yet. At the time limit, some have only just ended, because of it.
+std::string list_open_calls(const SandboxState& st, bool at_time_limit) {
+    const auto list = [at_time_limit](const auto& calls) {
         std::string out;
         size_t n = 0;
         for (const auto& call : calls) {
-            if (++n > 5) continue;
+            if ((call->done.load() && !at_time_limit) || ++n > 5) continue;
             std::string args = call->args_json;
             if (args.size() > 100) {
                 utf8_truncate(args, 100);
@@ -333,7 +334,8 @@ std::string list_open_calls(const SandboxState& st) {
         }
         return n > 5 ? out + " and " + std::to_string(n - 5) + " more" : out;
     };
-    return list(st.active_calls) + (st.queued_calls.empty() ? "" : ". Not started: " + list(st.queued_calls));
+    const std::string open = list(st.active_calls), queued = list(st.queued_calls);
+    return open + (open.empty() || queued.empty() ? "" : ". ") + (queued.empty() ? "" : "Not started: " + queued);
 }
 
 // JS_EXCEPTION if the result doesn't fit into the memory of the script. The error isn't set then.
@@ -883,7 +885,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     state.count_server_time = opts.count_server_time;
     state.max_output_bytes = opts.max_output_bytes;
     state.should_cancel = opts.should_cancel ? &opts.should_cancel : nullptr;
-    state.is_over = [&state] { return (state.should_cancel && (*state.should_cancel)()) || state.clock.is_over(); };
+    state.is_over = [&state] { return state.stopped.load() || (state.should_cancel && (*state.should_cancel)()) || state.clock.is_over(); };
     state.nested_depth = opts.nested_depth;
     state.max_nested_depth = opts.max_nested_depth;
     state.script_name = opts.script_name;
@@ -1046,7 +1048,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                 fail("");
                 return true;
             }
-            stopped_calls = list_open_calls(state);
+            stopped_calls = list_open_calls(state, true);
             cleanup_async_calls();  // they stop because the time is over
             state.timed_out.store(false);
             state.clock.start(1000);  // to make a text of the result
@@ -1161,6 +1163,10 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
         }
     }
 
+    // If calls are still open now, the script was stopped before its end. Nobody would hear how they end, so they stop, too.
+    const std::string open_calls = abort_reason().empty() ? list_open_calls(state, false) : "";
+    state.stopped.store(true);
+
     // What failed without the script's noticing
     size_t more_errors = 0;
     for (const FailedPromise& failed : state.unhandled) {
@@ -1177,6 +1183,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
         if (opts.capture_return_json) add_error("", note);  // a check that didn't come to its end
         else problems += (problems.empty() ? "[" : "\n[") + note + "]";
     }
+    if (!open_calls.empty()) problems += "\n[Stopped with the script: " + open_calls + "]";
     out.is_error = !errors.empty();
 
     if (!state.logs.empty()) shown = shown.empty() ? state.logs : state.logs + "\nResult:\n" + shown;
