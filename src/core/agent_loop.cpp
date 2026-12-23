@@ -104,8 +104,9 @@ static VpFileCheck vp_check_safe_regular_file(const std::string& path,
         return VpFileCheck::Rejected;
     }
     std::string rp = normalize_slashes(rbuf);
-    std::string ar = normalize_slashes(root_buf);
-    if (!vp_path_eq_or_under(rp, ar)) {
+    // On Windows, realpath() takes a junction for a normal folder.
+    const RealPath target = real_path(rp), root = real_path(root_buf);
+    if (!target.certain || !root.certain || !vp_path_eq_or_under(target.path, root.path)) {
         if (err_out) *err_out = "Rejected verify script escaping overlay root: " + path;
         return VpFileCheck::Rejected;
     }
