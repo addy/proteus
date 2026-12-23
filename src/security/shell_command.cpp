@@ -506,6 +506,7 @@ struct Check {
     std::string own_folder;  // where Proteus keeps this user's settings; "" if the command is only being displayed
     bool in_closed = false;  // starts in a folder that is `closed`
     bool moves_git = false;  // the text can change what git is about, as GIT_DIR=x does
+    bool for_git = false;  // git gets the words, so :!private is no file
 };
 
 // Finds a word in a list separated by spaces.
@@ -764,7 +765,7 @@ static bool is_exclusion(std::string_view word) {
 // Whether a rule says that this file or folder may not be read without a question. If it isn't certain which
 // file it is, that could be.
 static bool is_closed(std::string_view text, bool expands, const Check& c) {
-    if (!c.ctx.closed || text.empty() || text == "-" || is_exclusion(text)) return false;
+    if (!c.ctx.closed || text.empty() || text == "-" || (c.for_git && is_exclusion(text))) return false;
     const std::string path = full_path(text, c);
     return path.empty() ? c.ctx.closed("") : path_is_closed(path, expands, c, c.ctx.closed);
 }
@@ -773,7 +774,7 @@ static bool is_closed(std::string_view text, bool expands, const Check& c) {
 // HEAD:private/x and :(top)private/x, below any of these folders.
 static bool word_is_closed(std::string_view word, const std::vector<std::string>& folders, const Check& c) {
     if (!c.ctx.closed) return false;
-    if (is_exclusion(word)) return false;
+    if (c.for_git && is_exclusion(word)) return false;
     const auto closed = [&](std::string_view text) {
         if (text.empty() || text == "-") return false;
         if (is_absolute(text) || text[0] == '~') return is_closed(text, true, c);
@@ -1757,6 +1758,7 @@ static bool ro_git(const Words& w, Check& c) {
         }
     }
     if (i >= w.size() || w[i].glob) return false;
+    at.for_git = true;
     // Signature placeholders start the signing program.
     for (size_t k = i + 1; k < w.size(); ++k) {
         if (w[k].text.find("%G") != std::string::npos ||
@@ -2407,7 +2409,9 @@ static bool is_left_out(const std::vector<std::string>& words, size_t i) {
 }
 
 // Whether one of these words, whatever the program does with it, may name something that is `closed`.
-static bool words_are_closed(const std::vector<std::string>& words, const std::vector<std::string>& folders, const Check& c) {
+static bool words_are_closed(const std::vector<std::string>& words, const std::vector<std::string>& folders, const Check& at) {
+    Check c = at;
+    c.for_git = runs_git(words);
     for (size_t i = 0; i < words.size(); ++i) {
         if (is_left_out(words, i)) continue;
         if (i == 0 && words[i].find_first_of("/\\") == kNpos) continue;  // a program from the PATH

@@ -787,11 +787,11 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
             log_audit_entry(generate_id("tc"), "deny", denied);
             return denied;
         }
-        // The hook may have had no time for its decision.
-        if (script_is_over && script_is_over()) return not_started("The script is over.");
-        // In the meantime, one of another call can have ended the script.
-        if (const std::string why = why_over(); !why.empty()) return not_started(why);
     }
+    // A hook may have had no time for its decision.
+    if (script_is_over && script_is_over()) return not_started("The script is over.");
+    // In the meantime, one of another call can have ended the script.
+    if (const std::string why = why_over(); !why.empty()) return not_started(why);
     const std::optional<HookVerdict> hooks_say = verdict_of(before);
     const HookVerdict* const verdict = hooks_say ? &*hooks_say : nullptr;
 

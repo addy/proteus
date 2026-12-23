@@ -217,6 +217,7 @@ static Reads of_find(const ProgramCall& call) {
     bool certain = true;  // each test has to be true for a file to be shown
     bool acted = false;   // tests that come later don't count any more
     FileChoice tests;
+    bool not_exactly = false, not_in_any_case = false;  // how the names that it leaves out are compared
     bool files = true, folders = true, links = true;
     for (; i < words.size(); ++i) {
         bool is_not = false;
@@ -239,6 +240,7 @@ static Reads of_find(const ProgramCall& call) {
             const std::string pattern(text(++i));
             if (acted || pattern.find('\\') != std::string::npos) continue;
             tests.only_any_case = tests.only_any_case || (any_case && !is_not);
+            if (is_not) (any_case ? not_in_any_case : not_exactly) = true;
             const bool name = in_list(kNames, test);
             if (is_not) (name ? tests.not_names : tests.not_paths).push_back(pattern);
             else if (name ? tests.only.empty() : tests.only_path.empty()) (name ? tests.only : tests.only_path).push_back(pattern);
@@ -261,6 +263,7 @@ static Reads of_find(const ProgramCall& call) {
         read.choice = {};
     }
     if (certain) {
+        tests.not_any_case = not_in_any_case && !not_exactly;
         tests.not_folders = std::move(read.choice.not_folders);
         tests.not_into = std::move(read.choice.not_into);
         read.choice = std::move(tests);
@@ -966,6 +969,15 @@ private:
         return true;
     }
 
+    // Whether a link leads to a folder that it is in itself. Programs don't go around in circles.
+    static bool leads_back(std::string link, const std::string& target) {
+        for (size_t slash = link.rfind('/'); slash != std::string::npos && slash > 0; slash = link.rfind('/')) {
+            link.resize(slash);
+            if (same_path(real_path(link).path, target)) return true;
+        }
+        return false;
+    }
+
     std::optional<ClosedFile> walk(const std::string& start, const FolderRead& read, const PermissionRule& possible) {
         const std::string folder = real_path(start).path;
         const std::string shown = plain_path(start);
@@ -998,7 +1010,9 @@ private:
             if (!read.follows_links || (read.levels >= 0 && std::count(rel.begin(), rel.end(), '/') >= read.levels)) return;
             if (all_.path(path, &rule) != FileRules::Access::Open) return (void)closed(Why::Found, rule, path);
             const std::string target = real_path(path).path;
-            if (!finds_all_of(read, folder, target) && visited_.insert(target).second) links_.push_back(path);
+            const bool is_new = !finds_all_of(read, folder, target) && visited_.insert(target).second;
+            // If the same files are there under another name, a rule can still be about this one.
+            if (is_new || (rules.possible_in(rel) && !leads_back(path, target))) links_.push_back(path);
         };
         const FileWalkReport report = walk_files(folder, options, [&](const std::string& rel) {
             return !((read.content || read.files) && look_at(rules, rel, join_path(shown, rel)));
@@ -1059,12 +1073,19 @@ private:
         return ended && !late_ && !(got_text && out.is_open()) && (exit_code == 0 || nothing_there);
     }
 
-    // One entry of the list. git diff --raw has ":100644 100644 1a2b... 3c4d... M" before the path, or before two of them.
+    // One entry of the list. git diff --raw has ":100644 100644 1a2b... 3c4d... M" before the path, or before two of them if a
+    // file was renamed or copied. A file can have a name like that, so the order counts.
     void listed(std::string_view entry) {
-        while (entry.starts_with('\n')) entry.remove_prefix(1);
-        if (read_.lists == FolderRead::Lists::Changes && entry.starts_with(':') && entry.size() > 7 && entry.find(' ') != std::string_view::npos) {
-            submodule_ = entry.substr(0, 24).find("160000") != std::string_view::npos;
-            return;
+        if (paths_left_ > 0) {
+            --paths_left_;
+        } else if (read_.lists == FolderRead::Lists::Changes) {
+            while (entry.starts_with('\n')) entry.remove_prefix(1);
+            if (entry.starts_with(':')) {
+                submodule_ = entry.substr(0, 24).find("160000") != std::string_view::npos;
+                const std::string_view status = entry.substr(entry.rfind(' ') + 1);
+                paths_left_ = !entry.starts_with("::") && (status.starts_with('R') || status.starts_with('C')) ? 2 : 1;  // :: is about a merge
+                return;
+            }
         }
         // git status has two letters before each path. After one that was renamed or copied comes the old path, without any.
         if (read_.lists == FolderRead::Lists::Status && !std::exchange(old_name_, false) && entry.size() > 3) {
@@ -1150,6 +1171,7 @@ private:
     const int64_t deadline_ms_;
     FileRules base_rules_;
     bool submodule_ = false;  // the next path is one
+    int paths_left_ = 0;      // that belong to the last entry of git diff --raw
     bool old_name_ = false;   // the next path is that of a file before it was renamed
     std::vector<std::string> places_;  // that the command names, in each spelling
     struct Place {
