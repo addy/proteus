@@ -1800,6 +1800,61 @@ TEST(hooks_know_subagents) {
     CHECK_CASE(events == "\"SessionStart\" \"UserPromptSubmit\" \"SubagentStart\" \"SubagentStop\" \"Stop\" ", events);
 }
 
+// It hasn't done what it was asked for. Whoever waits for that has to see it, and what it has written stays.
+TEST(a_subagent_that_a_hook_has_stopped_has_failed) {
+    const std::string repo = make_temp_dir("proteus_stopped_subagent");
+    write_file_str(repo + "/hello.txt", "original\n");
+    const auto git = [&](const Args& args) {
+        proteus::ProgramStart start;
+        start.argv = {"git", "-c", "user.name=t", "-c", "user.email=t@example.com"};
+        start.argv.insert(start.argv.end(), args.begin(), args.end());
+        start.cwd = repo;
+        const auto end = proteus::run_program(std::move(start), 60000, [](std::string_view) {});
+        return end.ok() && end.value->exit_code == 0;
+    };
+    EXPECT_TRUE(git({"init"}) && git({"config", "core.autocrlf", "false"}) && git({"add", "."}) && git({"commit", "-m", "first"}));
+    for (const bool background : {false, true}) {
+        for (const bool stops : {true, false}) {
+            ScriptedServer server([](const std::string&, const std::string& body) {
+                return has(body, "call_1") ? chat_text("All done.") : chat_tools({{"call_1", "edit", R"({"path":"hello.txt","target":"original","replacement":"changed"})"}});
+            });
+            AgentRig rig("proteus_stopped_subagent_rig", server.url());
+            rig.cfg.workspace_dir = repo;
+            if (stops) add_hook(rig.hooks, {"PostToolUse", {"--answer", "0", R"({"continue": false, "stopReason": "Ask somebody first."})"}, false, "edit"});
+            const auto agent = rig.agent();
+            const std::string what = std::string(background ? "in the background" : "at once") + (stops ? ", stopped: " : ": ");
+            const auto r = agent->dispatch_tool_governed("subagent", std::string(R"({"prompt":"Change it","worktree":true,"background":)") + (background ? "true}" : "false}"));
+            CHECK_CASE(r.is_error == (stops && !background), what + r.output);
+            const auto started = rig.tracker.list_snapshots();
+            CHECK_CASE(started.size() == 1, what + std::to_string(started.size()) + " subagents");
+            const std::string id = started.at(0).id;
+            if (background) {
+                proteus::WatchRequest on_fail;
+                on_fail.kind = proteus::WatcherKind::ProcessExit;
+                on_fail.target = id;
+                on_fail.trigger = {.action = proteus::WatchTriggerAction::WakeTurn, .prompt_template = "Look at {{target}}", .only_on_failure = true};
+                EXPECT_TRUE(rig.tracker.add_watcher(on_fail).ok());
+                for (int i = 0; i < 1500 && rig.tracker.get_snapshot(id).value->state == proteus::BgItemState::Running; ++i) usleep(20000);
+                bool woken = false;
+                for (int i = 0; i < 100 && !woken; ++i) {
+                    for (const auto& event : rig.tracker.drain_pending_events()) woken = woken || event.auto_turn;
+                    if (!stops && i > 10) break;
+                    usleep(20000);
+                }
+                CHECK_CASE(woken == stops, what + (woken ? "the watcher says that it has failed" : "the watcher says nothing"));
+            }
+            const auto item = rig.tracker.get_snapshot(id);
+            EXPECT_TRUE(item.ok());
+            CHECK_CASE(item.value->state == (stops ? proteus::BgItemState::Failed : proteus::BgItemState::Completed), what + proteus::bg_item_state_name(item.value->state));
+            CHECK_CASE(item.value->worktree_path.empty() != stops, what + "the folder is " + item.value->worktree_path);
+            if (!background) CHECK_CASE(has(r.output, stops ? "Ask somebody first." : "All done.") && has(r.output, "Worktree kept at: ") == stops && has(r.output, "[Worktree Changes]"), what + r.output);
+            if (!stops) continue;
+            CHECK_CASE(read_file_str(item.value->worktree_path + "/hello.txt") == "changed\n", what + "the work is gone from " + item.value->worktree_path);
+            CHECK_CASE(git({"worktree", "remove", "--force", item.value->worktree_path}), what + item.value->worktree_path);
+        }
+    }
+}
+
 // A hook at SubagentStart can write a log, or ask somebody. In a session, it only hears of a subagent that may start.
 TEST(replay_asks_hooks_only_about_subagents_that_may_start) {
     using enum proteus::PermissionEffect;

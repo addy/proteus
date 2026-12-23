@@ -3158,6 +3158,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
             auto tr = child.run_turn(sub_prompt, child_cbs);
             BgItemState final_state = BgItemState::Completed;
             std::string final_detail;
+            bool stopped_by_hook = false;  // in the middle of its work
             if (!tr.ok()) {
                 bool was_cancelled = cancel_flag->load() ||
                                      (parent_cancel && parent_cancel()) ||
@@ -3168,14 +3169,16 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
             } else {
                 turns = tr.value->turns_executed;
                 tools_count = tr.value->tool_calls_executed;
-                final_detail = "done (" + std::to_string(turns) + "t · " +
+                stopped_by_hook = tr.value->incomplete_kind == "stopped_by_hook";
+                if (stopped_by_hook) final_state = BgItemState::Failed;
+                final_detail = std::string(stopped_by_hook ? "stopped by a hook" : "done") + " (" + std::to_string(turns) + "t · " +
                                std::to_string(tools_count) + " tools)";
-                res = {tr.value->final_text, false, "", "allow"};
+                res = {tr.value->final_text, stopped_by_hook, "", "allow"};
                 if (tr.value->incomplete_kind == "turn_limit") {
                     res.output += "\n\n[The subagent used up its " + std::to_string(child.config().max_turns) +
                                   " turns, so its work may not be finished. Split the task, or start another "
                                   "subagent for the rest.]";
-                } else if (tr.value->incomplete_kind == "stopped_by_hook") {
+                } else if (stopped_by_hook) {
                     res.output += (res.output.empty() ? "[" : "\n\n[") + tr.value->incomplete_reason + "]";
                 } else if (!tr.value->incomplete_reason.empty()) {
                     res.output += "\n\n[The subagent's answer was cut off at the output limit. "
@@ -3187,7 +3190,12 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
 
             if (wt_guard.active) {
                 const WorktreeChanges changes = worktree_changes(perms_ptr, wt_guard.wt_path, child_cfg.workspace_dir);
-                if (!changes.status.empty() || !changes.diff.empty() || changes.hidden > 0 || keep_worktree) {
+                const bool has_changes = !changes.status.empty() || !changes.diff.empty() || changes.hidden > 0;
+                if (stopped_by_hook && has_changes && !keep_worktree) {  // somebody may want to go on from there
+                    wt_guard.keep = true;
+                    if (tracker) tracker->set_worktree_path(sub_id, native_path(wt_guard.wt_path));
+                }
+                if (has_changes || keep_worktree) {
                     std::string section;
                     if (!changes.status.empty()) section += "Status:\n" + changes.status + "\n";
                     if (!changes.diff.empty()) {
@@ -3200,7 +3208,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
                     if (changes.hidden > 0) {
                         section += (section.empty() ? "" : "\n") + ("(not shown, because of a rule: " + number_of(changes.hidden, "file", "files")) + ")\n";
                     }
-                    if (keep_worktree) {
+                    if (wt_guard.keep) {
                         if (!section.empty()) section += "\n";
                         section += "Worktree kept at: " + native_path(wt_guard.wt_path) + "\n";
                     }
