@@ -1386,6 +1386,36 @@ TEST(hooks_of_the_user_can_approve_a_call) {
     CHECK_CASE(rig.perms.check({"mcp:a:b", "a/b", "", ""}, &yes).decision_label == "deny", "a locked rule asks");
 }
 
+// Two rules can be about one saved tool: "promoted:name" and "name". A locked one asks, whatever a hook, the other rule or the mode says.
+TEST(a_locked_rule_for_a_saved_tool_always_asks) {
+    using enum proteus::PermissionEffect;
+    for (const bool yolo : {true, false}) {
+        for (const char* locked : {"promoted:shout", "shout"}) {
+            AgentRig rig("proteus_locked_tool", "");
+            const auto agent = rig.agent();
+            EXPECT_TRUE(!agent->dispatch_tool_governed("code_exec", R"({"code":"await session.promoteTool({name: 'shout', description: 'x', scope: 'session', code: 'export default () => 1;'});"})").is_error);
+            add_hook(rig.hooks, {"PreToolUse", {"--answer", "0", R"({"decision": "allow"})"}, false});
+            rig.perms.add_locked_rule({Ask, locked, "", "policy"});
+            rig.perms.add_rule({Ask, locked == std::string("shout") ? "promoted:shout" : "shout", "", "config"});
+            rig.perms.set_yolo(yolo);
+            const std::string what = std::string(locked) + (yolo ? " in yolo: " : ": ");
+            int asked = 0;
+            rig.perms.set_ask_callback([&](const proteus::PermissionRequest& request) {
+                ++asked;
+                CHECK_CASE(request.tool_name == locked, what + request.tool_name);
+                return proteus::ApprovalResult{proteus::UserApproval::AllowSession, ""};
+            });
+            for (const int calls : {1, 2}) {
+                const auto r = agent->dispatch_tool_governed("shout", "{}");
+                CHECK_CASE(!r.is_error && asked == calls, what + std::to_string(asked) + " questions, " + r.output);
+            }
+            const auto report = proteus::replay_entries_policies({{"1", "", "promoted:shout", "{}", "allow_once", false, ""}}, "test", rig.ws, &rig.perms, &rig.hooks);
+            EXPECT_TRUE(report.ok() && report.value->steps.size() == 1);
+            CHECK_CASE(report.value->steps[0].replayed_decision == "ask", what + "the replay says " + report.value->steps[0].replayed_decision);
+        }
+    }
+}
+
 // The original must not run if a hook wanted another command and nobody can tell which.
 TEST(rewritten_commands_run_or_nothing_does) {
     const bool windows = proteus::process_is_windows_host();

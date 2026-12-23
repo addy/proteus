@@ -3689,12 +3689,6 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
                                    "Execute promoted micro-tool " + tool_name, effective_args};
             PermissionRequest bare_req{tool_name, target,
                                        "Execute promoted micro-tool " + tool_name, effective_args};
-            bool locked_ask = false;
-            bool bare_locked_ask = false;
-            bool bare_explicit_ask = false;
-            PermissionEffect eff = permissions_->evaluate_with_meta(preq, &locked_ask);
-            PermissionEffect bare_eff =
-                permissions_->evaluate_with_meta(bare_req, &bare_locked_ask, &bare_explicit_ask);
             auto log_promoted_deny = [&](const std::string& label, const std::string& msg) {
                 if (store_ && store_->is_open() && !session_id_.empty()) {
                     ToolAuditRecord aud;
@@ -3709,19 +3703,13 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
                     (void)store_->log_tool_audit(aud);
                 }
             };
-            if (eff == PermissionEffect::Deny || bare_eff == PermissionEffect::Deny) {
+            const PermissionRequest* const check_req = permissions_->for_promoted_tool(preq, bare_req, verdict && verdict->allows);
+            if (!check_req) {
                 std::string msg = "Permission denied: blocked by rule for promoted:" + tool_name;
                 log_promoted_deny("deny", msg);
                 return {msg, true, "", "deny"};
             }
-            // A rule for the bare name counts, too, if nothing else would ask.
-            const bool no_other_question = eff == PermissionEffect::Allow || (verdict && verdict->allows);
-            const PermissionRequest& check_req =
-                ((bare_locked_ask || (bare_explicit_ask && no_other_question)) &&
-                 bare_eff == PermissionEffect::Ask)
-                    ? bare_req
-                    : preq;
-            auto dec = permissions_->check(check_req, verdict);
+            auto dec = permissions_->check(*check_req, verdict);
             decision_label = dec.decision_label;
             if (!dec.allowed) {
                 std::string msg = "Permission denied: " + dec.reason;
