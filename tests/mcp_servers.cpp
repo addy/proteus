@@ -1164,19 +1164,23 @@ TEST(questions_end_when_their_call_has_an_answer) {
     // These servers ask the user, and answer the call without waiting for that.
     StdioServer stdio_server({}, 2000);
     std::atomic<int> answers_over_http{0};
+    std::atomic<bool> given_up{false};
     KeepAliveServer http_server([&](const RpcMessage& m, const KeepAliveServer::Connection& c) -> std::optional<std::string> {
         if (m.method == "initialize") return http_answer("200 OK", rpc_result(m.id, kHello));
         if (m.method == "tools/list") return http_answer("200 OK", rpc_result(m.id, kTools));
         if (m.answer == "cancel") ++answers_over_http;
         if (m.method != "tools/call") return http_answer("202 Accepted", "");
         c.say(kStream);
+        if (m.tool == "wait") return (void)wait_until([&] { return given_up.load(); }), std::nullopt;
         c.say(sse(rpc_question("\"q1\"", "form")));
         c.say(sse(rpc_result(m.id, text_result(m.text))));
         return std::nullopt;
     });
     proteus::HttpClient http;
     proteus::McpManager over_http(&http, nullptr, nullptr);
-    over_http.add_server_config(http_server_config(http_server.url()));
+    auto config = http_server_config(http_server.url());
+    config.timeout_ms = 2000;
+    over_http.add_server_config(config);
 
     std::atomic<int> forms{0}, ended{0};
     std::atomic<bool> answered{false};
@@ -1192,7 +1196,8 @@ TEST(questions_end_when_their_call_has_an_answer) {
         const std::string answer = mcp->execute_tool("notes", "form", R"({"text":"go on"})").output;
         CHECK_CASE(answer == "go on", answer);
         // The time of the next call counts.
-        const TimedCall next([&] { return mcp == &over_http ? said("didn't answer within 2 seconds") : stdio_server.call("wait"); });
+        const TimedCall next([&] { return mcp->execute_tool("notes", "wait", "{}"); });
+        given_up.store(true);
         CHECK_CASE(has(next.output, "didn't answer within 2 seconds") && next.ms < kAtOnceMs, next.what());
         CHECK_CASE(wait_until([&] { return forms == 1 && ended == 1; }), std::to_string(forms) + " forms, " + std::to_string(ended) + " ended");
         const auto heard = [&] { return mcp == &over_http ? answers_over_http.load() : stdio_server.count("answer cancel"); };
