@@ -90,7 +90,7 @@ static std::string make_replay_hook_payload(const std::string& session_id,
 
 static bool is_allow_decision(std::string_view d) {
     return d == "allow" || d == "allow_once" || d == "allow_session" ||
-           d == "allow_always" || d == "allow_auto_ro" || d == "yolo";
+           d == "allow_always" || d == "allow_auto_ro" || d == "allow_hook" || d == "yolo";
 }
 
 static bool is_deny_decision(std::string_view d) {
@@ -169,23 +169,25 @@ static bool replay_is_abs_path(std::string_view p) {
     return false;
 }
 
-static std::string effect_to_replay_decision(PermissionEffect eff,
-                                             const PermissionRequest& preq,
-                                             bool is_locked_ask,
-                                             PermissionEngine* permissions,
-                                             const std::string& recorded) {
+static std::string replay_decide(PermissionEngine& permissions,
+                                 const PermissionRequest& preq,
+                                 const std::string& recorded,
+                                 bool hook_allows) {
+    bool is_locked_ask = false, a_rule_asks = false;
+    const PermissionEffect eff = permissions.evaluate_with_meta(preq, &is_locked_ask, &a_rule_asks);
     if (eff == PermissionEffect::Deny) return "deny";
     if (eff == PermissionEffect::Allow) return "allow";
-    if (!is_locked_ask && permissions) {
-        ApprovalMode m = permissions->mode();
+    if (!is_locked_ask) {
+        ApprovalMode m = permissions.mode();
         if (m == ApprovalMode::Yolo) return "yolo";
-        if (m == ApprovalMode::Auto && preq.tool_name == "shell" && permissions->only_reads(preq)) {
+        if (m == ApprovalMode::Auto && preq.tool_name == "shell" && permissions.only_reads(preq)) {
             return "allow_auto_ro";
         }
     }
+    if (hook_allows && !a_rule_asks) return "allow_hook";
     // Such an answer covers later calls, too. They are recorded as allowed. A locked rule asks every time.
     const bool covers_more = recorded == "allow_session" || recorded == "allow_always";
-    if (permissions && covers_more && !is_locked_ask) permissions->approve_for_session(preq);
+    if (covers_more && !is_locked_ask) permissions.approve_for_session(preq);
     return "ask";
 }
 
@@ -223,8 +225,10 @@ static std::string evaluate_replay_permission(const std::string& workspace_dir,
                                               const std::string& tool_name,
                                               const std::string& args_json,
                                               PermissionEngine* permissions,
-                                              const std::string& recorded) {
+                                              const std::string& recorded,
+                                              bool hook_allows) {
     if (!permissions) return "allow";
+    const auto decide = [&](const PermissionRequest& preq) { return replay_decide(*permissions, preq, recorded, hook_allows); };
 
     std::string srv, mtool;
     if (McpManager::parse_qualified_tool_name(tool_name, srv, mtool) ||
@@ -243,23 +247,17 @@ static std::string evaluate_replay_permission(const std::string& workspace_dir,
             if (preq.reads_mcp_resource) preq.target = std::move(uri);
             yyjson_doc_free(d);
         }
-        bool is_locked_ask = false;
-        PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
-        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions, recorded);
+        return decide(preq);
     }
 
     if (tool_name == "code_exec") {
         PermissionRequest preq{"code_exec", "quickjs-ng", "Execute Code Mode script", args_json};
-        bool is_locked_ask = false;
-        PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
-        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions, recorded);
+        return decide(preq);
     }
 
     if (tool_name == "subagent" || is_plugin_tool(tool_name)) {
         PermissionRequest preq{tool_name, tool_name == "subagent" ? "child-agent" : "plugin", "Run " + tool_name, args_json};
-        bool is_locked_ask = false;
-        PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
-        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions, recorded);
+        return decide(preq);
     }
 
     if (tool_name.starts_with("promoted:")) {
@@ -267,28 +265,23 @@ static std::string evaluate_replay_permission(const std::string& workspace_dir,
         std::string target = "session:" + pname;
         PermissionRequest preq{tool_name, target, "Execute promoted micro-tool " + pname, args_json};
         PermissionRequest bare_req{pname, target, "Execute promoted micro-tool " + pname, args_json};
-        bool locked_ask = false;
         bool bare_locked_ask = false;
         bool bare_explicit_ask = false;
-        PermissionEffect eff = permissions->evaluate_with_meta(preq, &locked_ask);
+        PermissionEffect eff = permissions->evaluate(preq);
         PermissionEffect bare_eff =
             permissions->evaluate_with_meta(bare_req, &bare_locked_ask, &bare_explicit_ask);
         if (eff == PermissionEffect::Deny || bare_eff == PermissionEffect::Deny) {
             return "deny";
         }
-        if ((bare_locked_ask || (bare_explicit_ask && eff == PermissionEffect::Allow)) &&
-            bare_eff == PermissionEffect::Ask) {
-            return effect_to_replay_decision(bare_eff, bare_req, bare_locked_ask, permissions, recorded);
-        }
-        return effect_to_replay_decision(eff, preq, locked_ask, permissions, recorded);
+        const bool no_other_question = eff == PermissionEffect::Allow || hook_allows;
+        const bool ask_for_bare = bare_eff == PermissionEffect::Ask && (bare_locked_ask || (bare_explicit_ask && no_other_question));
+        return decide(ask_for_bare ? bare_req : preq);
     }
 
     if (tool_name == "tool:promote") {
         std::string target = extract_promote_target(workspace_dir, args_json);
         PermissionRequest preq{"tool:promote", target, "Promote micro-tool", args_json};
-        bool is_locked_ask = false;
-        PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
-        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions, recorded);
+        return decide(preq);
     }
 
     if (tool_name == "verify_pipeline") {
@@ -304,10 +297,7 @@ static std::string evaluate_replay_permission(const std::string& workspace_dir,
         if (!script.starts_with("//") && stat(script.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
             if (auto raw = OverlayFS::read_raw_file(script); raw.ok()) content = std::move(*raw.value);
         }
-        const PermissionRequest preq = build_verify_script_request(*permissions, script, content);
-        bool is_locked_ask = false;
-        const PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
-        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions, recorded);
+        return decide(build_verify_script_request(*permissions, script, content));
     }
 
     PermissionRequest preq = build_builtin_permission_request(workspace_dir, tool_name, args_json);
@@ -324,9 +314,7 @@ static std::string evaluate_replay_permission(const std::string& workspace_dir,
             return "deny";
         }
     }
-    bool is_locked_ask = false;
-    PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
-    return effect_to_replay_decision(eff, preq, is_locked_ask, permissions, recorded);
+    return decide(preq);
 }
 
 static std::string effective_hook_cwd(const std::string& workspace_dir,
@@ -466,7 +454,7 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
                                (e.tool_name == "verify_pipeline" ? !e.output.starts_with("Permission denied")
                                                                  : e.output.find(kNotOnToolList) != std::string::npos);
         bool hook_denied = false;
-        bool hook_ask = false;
+        bool hook_ask = false, hook_allows = false;
         if (e.tool_name == "verify_pipeline") {
             // A verification script isn't a tool, so no hook sees it, and it can't be switched off.
         } else if (is_disabled(e.tool_name) || is_disabled(hook_name)) {
@@ -476,6 +464,9 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
         } else if (hooks) {
             std::string payload = replay_detail::make_replay_hook_payload(
                 source_id, hook_name, effective_args, e.parent_call_id, hook_cwd);
+            payload = add_hook_facts(payload, {{"tool_use_id", e.id},
+                                               {"shell", e.tool_name == "shell" ? resolve_shell_spec(hooks->shell()).kind : ""},
+                                               {"permission_mode", permissions ? approval_mode_name(permissions->mode()) : ""}});
             HookOutcome ho = hooks->fire(HookEvent::PreToolUse, payload, hook_name);
             if (ho.updated_input.has_value()) {
                 effective_args = *ho.updated_input;
@@ -494,13 +485,14 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
                 hook_ask = true;
                 step.hook_reason = ho.reason;
             }
+            hook_allows = ho.action == HookAction::Allow;
         }
 
         if (undecided) {
             step.replayed_decision = step.recorded_decision;
         } else if (!hook_denied) {
             std::string perm_dec = replay_detail::evaluate_replay_permission(
-                workspace_dir, e.tool_name, effective_args, permissions, step.recorded_decision);
+                workspace_dir, e.tool_name, effective_args, permissions, step.recorded_decision, hook_allows);
             if (hook_ask && perm_dec != "deny" &&
                 !(permissions && permissions->yolo())) {
                 step.replayed_decision = "ask";

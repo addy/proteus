@@ -99,6 +99,14 @@ std::string serialize_mut(yyjson_mut_doc* doc) {
     return out;
 }
 
+std::string json_quoted(std::string_view text) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_doc_set_root(doc, yyjson_mut_strncpy(doc, text.data(), text.size()));
+    std::string out = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
 }  // namespace proteus
 
 extern "C" {

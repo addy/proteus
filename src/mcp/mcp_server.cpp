@@ -760,46 +760,39 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
     }
 
     // 1. PreToolUse hooks
-    bool force_ask = false;
-    std::string force_ask_reason;
+    HookOutcome before;
+    std::vector<std::pair<std::string, std::string>> facts;
     if (hooks_) {
+        facts.emplace_back("tool_use_id", generate_id("call"));
+        if (name == "shell") facts.emplace_back("shell", resolve_shell_spec(opts_.shell).kind);
+        if (permissions_) facts.emplace_back("permission_mode", approval_mode_name(permissions_->mode()));
         std::string payload = mcpsrv::mcpsrv_make_hook_payload(
             session_id_, name, effective_args, "", false, parent_call_id, hook_cwd);
-        auto ho = hooks_->fire(HookEvent::PreToolUse, payload, name);
-        if (ho.updated_input.has_value()) {
-            effective_args = *ho.updated_input;
-        }
-        if (ho.action == HookAction::Deny) {
-            ToolExecutionResult denied{"Blocked by PreToolUse hook: " + ho.reason, true, "", "deny"};
+        before = hooks_->fire(HookEvent::PreToolUse, add_hook_facts(payload, facts), name);
+        if (before.updated_input) effective_args = *before.updated_input;
+        if (before.action == HookAction::Deny) {
+            ToolExecutionResult denied{output_after_hooks("Blocked by PreToolUse hook: " + before.reason, before, {}), true, "", "deny"};
             log_audit_entry(generate_id("tc"), "deny", denied);
             return denied;
         }
-        if (ho.action == HookAction::Ask) {
-            force_ask = true;
-            force_ask_reason = ho.reason;
-        }
     }
+    const std::optional<HookVerdict> hooks_say = verdict_of(before);
+    const HookVerdict* const verdict = hooks_say ? &*hooks_say : nullptr;
 
     auto apply_post_hook = [&](ToolExecutionResult res) {
         if (hooks_) {
             std::string payload = mcpsrv::mcpsrv_make_hook_payload(
                 session_id_, name, effective_args, res.output, res.is_error, parent_call_id, hook_cwd);
-            auto ho = hooks_->fire(HookEvent::PostToolUse, payload, name);
-            if (ho.updated_output.has_value()) {
-                res.output = *ho.updated_output;
-            }
-            if (!ho.extra_context.empty()) {
-                if (!res.output.empty()) res.output += "\n\n";
-                res.output += ho.extra_context;
-            }
+            const auto after = hooks_->fire(HookEvent::PostToolUse, add_hook_facts(payload, facts), name);
+            res.output = output_after_hooks(std::move(res.output), before, after);
         }
         return res;
     };
 
     // Never prompt interactively on stdio in MCP server mode; fail closed unless --yolo.
-    if (force_ask && !(permissions_ && permissions_->yolo())) {
+    if (before.action == HookAction::Ask && !(permissions_ && permissions_->yolo())) {
         std::string msg = "Blocked by PreToolUse hook (ask in non-interactive serve-mcp): " +
-                          force_ask_reason;
+                          before.reason;
         ToolExecutionResult denied{msg, true, "", "deny"};
         log_audit_entry(generate_id("tc"), "deny", denied);
         return denied;
@@ -809,7 +802,7 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
     if (name == "tool_search") {
         if (permissions_) {
             PermissionRequest preq{"tool_search", "tools", "Search exposed MCP tools", effective_args};
-            auto dec = permissions_->check(preq);
+            auto dec = permissions_->check(preq, verdict);
             if (!dec.allowed) {
                 ToolExecutionResult denied{"Permission denied: " + dec.reason, true, "", dec.decision_label};
                 log_audit_entry(generate_id("tc"), dec.decision_label, denied);
@@ -835,7 +828,7 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
         std::string decision_label = "allow";
         if (permissions_) {
             PermissionRequest preq{"code_exec", "quickjs-ng", "Execute Code Mode script", effective_args};
-            auto dec = permissions_->check(preq);
+            auto dec = permissions_->check(preq, verdict);
             decision_label = dec.decision_label;
             if (!dec.allowed) {
                 ToolExecutionResult denied{"Permission denied: " + dec.reason, true, "", decision_label};
@@ -881,7 +874,7 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
         std::string decision_label = "allow";
         if (permissions_) {
             PermissionRequest preq{name, "plugin", "Execute plugin tool " + name, effective_args};
-            auto dec = permissions_->check(preq);
+            auto dec = permissions_->check(preq, verdict);
             decision_label = dec.decision_label;
             if (!dec.allowed) {
                 ToolExecutionResult denied{"Permission denied: " + dec.reason, true, "", decision_label};
@@ -921,6 +914,7 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
     rt.overlay = overlay_;
     rt.http = http_;
     rt.permissions = permissions_;
+    rt.hook_verdict = verdict;
     rt.store = store_;
     rt.shell_tasks = &shell_tasks_;
     rt.bg_tracker = &bg_tracker_;

@@ -53,6 +53,7 @@ struct AgentConfig {
     int max_turns = 0;  // <= 0 means unlimited (interactive default)
     int subagent_depth = 0;
     int max_subagent_depth = 2;
+    std::string subagent_id, subagent_role;  // if this is one, for hooks
     int64_t context_window = 0;  // 0: what suits the model
     bool context_window_explicit = false;  // from the command line, as above
     int auto_compact_percent = 85;
@@ -144,8 +145,8 @@ struct TurnSummary {
     std::optional<bool> verified;  // whether a verification script let the answer pass, if there was one
 };
 
-// What went wrong in a turn. `kind` is "connection_lost", "output_limit" or "turn_limit" if the answer is
-// incomplete, "refused" if the provider or the model refused, and empty for other errors.
+// What went wrong in a turn. `kind` is "connection_lost", "output_limit", "turn_limit" or "stopped_by_hook" if the
+// answer is incomplete, "refused" if the provider or the model refused, and empty for other errors.
 // Both are empty after a complete answer.
 struct TurnProblem {
     std::string kind;
@@ -155,6 +156,12 @@ TurnProblem turn_problem(const Result<TurnSummary>& res);
 
 // The line of the jsonl output that says that an answer is incomplete.
 std::string format_incomplete_jsonl(const TurnProblem& problem);
+
+enum class CompactCause {
+    Asked,    // the user wants it
+    Size,     // the conversation has become long
+    TooLong,  // the model couldn't take it any more
+};
 
 struct CompactSummary : Checkpoint {
     std::string summary_text;  // "" if there was nothing to summarize yet. It can repeat secrets, so never show it
@@ -211,7 +218,8 @@ public:
     Status init_session(const std::string& resume_session_id = "",
                         const std::string& parent_session_id = "",
                         bool create_if_missing = false);
-    void close_session();
+    // `reason` is for hooks: "clear" or "resume" if another session follows.
+    void close_session(const std::string& reason = "other");
 
     const AgentConfig& config() const { return cfg_; }
     // What the current model can do, with the limits that the user has set.
@@ -281,11 +289,11 @@ public:
     // How far the last turn came, also if it ended with an error.
     const TurnSummary& last_turn() const { return last_turn_; }
 
-    // Replaces all but the last messages by a summary that the model writes. PreCompact hooks can add what
-    // has to stay word for word. Nothing changes if it fails or is cancelled. With `too_long`, the model
-    // couldn't take the conversation any more.
-    Result<CompactSummary> compact(const std::string& focus = "",
-                                   const std::function<bool()>& should_cancel = {}, bool too_long = false);
+    // Replaces all but the last messages by a summary that the model writes. PreCompact hooks can prevent that, or add
+    // what has to stay word for word. Nothing changes if it fails or is cancelled. `wanted` is what the user wants the
+    // summary to be about.
+    Result<CompactSummary> compact(const std::string& wanted = "", const std::function<bool()>& should_cancel = {},
+                                   CompactCause cause = CompactCause::Asked);
 
     // Public single-tool governed execution (used by direct tool calls AND Code Mode scripts).
     ToolExecutionResult dispatch_tool_governed(const std::string& tool_name,
@@ -389,6 +397,13 @@ private:
     std::string why_no_files(const std::string& tool, Caller caller) const;  // see CodeModeOptions
     FileRules file_rules(const std::string& tool) const;                     // for the files of the workspace
     void tell_refusal(const std::string& tool_name, std::string_view output) const;
+    // Fires an event with what every hook gets to know: the model, the approval mode, and which subagent this is. `facts`
+    // are other texts for the input.
+    HookOutcome fire_hooks(HookEvent ev, const std::string& payload, const std::string& subject,
+                           std::vector<std::pair<std::string, std::string>> facts = {},
+                           const std::function<bool()>& should_cancel = nullptr) const;
+    void remember_stop(const HookOutcome& hooks);
+    std::optional<std::string> wanted_stop() const;
     ToolExecutionResult run_subagent_tool(const std::string& args_json,
                                           const std::function<bool()>& should_cancel = nullptr);
     ToolExecutionResult run_update_steps_tool(const std::string& args_json);
@@ -464,6 +479,8 @@ private:
     int64_t next_prune_at_tokens_ = 0;
     bool last_turn_cache_miss_ = false;
     std::string limits_asked_for_;  // the model whose limits the provider was last asked for
+    mutable std::mutex stop_mu_;
+    std::optional<std::string> stop_;  // a hook of a tool wants the turn to end, and why
 };
 
 // The result of a command that the user ran, or nothing if the message is something else. It is between marks with the

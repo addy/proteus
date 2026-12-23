@@ -247,7 +247,7 @@ Which shell runs the model's commands and your hooks is decided in this order:
 3. `"shell"` in `config.json` (Project → User → Zip)
 4. `"auto"` default: on Windows [`gash`](#recommended-on-windows-gash) if it's on `PATH`, otherwise `powershell.exe`; on POSIX `/bin/bash` with `/bin/sh` fallback
 
-With `auto` on Windows, only the model's commands run in `gash`. [Hooks](MCP_AND_HOOKS.md#2-external-json-hooks-hooksjson) and the command of `proteus watch --cmd` stay with PowerShell, because you wrote them for it. A shell that you name yourself is used for all of them. If it isn't on this computer, Proteus says so when it starts, and with `--shell` it doesn't start.
+With `auto` on Windows, only the model's commands run in `gash`. [Hooks](MCP_AND_HOOKS.md#2-external-json-hooks-hooksjson) and the command of `proteus watch --cmd` stay with PowerShell, because you wrote them for it. Only hooks [from Claude Code](MCP_AND_HOOKS.md#hooks-from-claude-code) run in bash if there is one. A shell that you name yourself is used for all of them. If it isn't on this computer, Proteus says so when it starts, and with `--shell` it doesn't start.
 
 Proteus automatically tailors the `shell` tool description sent to the model so the LLM emits syntax matching the active shell. `proteus --info` shows which shell is used, and why.
 

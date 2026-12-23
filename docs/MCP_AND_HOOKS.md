@@ -158,7 +158,7 @@ Use `proteus serve-mcp` to offer Proteus's native pure-C++ tools (`read`, `glob`
 
 - **Protocol:** Newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` (CRLF-safe; all diagnostics strictly to `stderr`; 16 MiB line limit). `serve-mcp` speaks the MCP versions 2024-11-05, 2025-03-26, and 2025-06-18. It answers a client that asks for another one with the newest of them. A line can also hold a batch of messages, which only 2025-03-26 has.
 - **Rules for files:** a [`deny` or `ask` rule for `read`](TOOLS_AND_SAFETY.md#safety-controls) also leaves the project's skills and instruction files out of the resources, because nobody can be asked. `serve-mcp` loads your saved rules only if you name your database with `--db`. The rules of a packed program always count.
-- **Only tools that can work:** `serve-mcp` can't ask you for approval, so it refuses calls that need one, and doesn't offer tools of which it would refuse every call. That is why the example has `--yolo`: without it, there is no `edit`. The approval is then up to the MCP client.
+- **Only tools that can work:** `serve-mcp` can't ask you for approval, so it refuses calls that need one, unless one of your hooks [approves](#what-hooks-get-and-answer) them. It doesn't offer tools of which it would otherwise refuse every call. That is why the example has `--yolo`: without it, there is no `edit`. The approval is then up to the MCP client.
 - **Only the workspace:** `read`, `glob`, `grep`, `write` and `edit` stay in the folder that `serve-mcp` works in, also with `--yolo`, and `shell` starts there. What counts is where a path really leads: symbolic links, and junctions on Windows, may lead to other places in the folder but not out of it. `read`, `glob` and `grep` also open the [output that was saved for this session](TOOLS_AND_SAFETY.md#edit-integrity--harness-feedback).
 - **Safe defaults:** `shell` is off unless `--allow-shell` and `--yolo` are passed, `--read-only` blocks mutations both directly and through nested `code_exec` calls, and baseline deny rules protect `.env`, `.ssh`, `.aws`, and private keys even with `--yolo`.
 - **Governance:** Every tool call (including nested `code_exec` calls) routes through `HookEngine`, `PermissionEngine`, and SQLite `tool_audit` (pass `--db <path>` to persist audit logs and `session.state`).
@@ -166,17 +166,69 @@ Use `proteus serve-mcp` to offer Proteus's native pure-C++ tools (`read`, `glob`
 
 ## Lifecycle Hooks & Plugins
 
-Proteus supports two hook engines executed across project → user → `/zip/` layers. Hooks run one after the other: first the plugins, then those in `hooks.json`. Each one gets what the ones before it have changed, and the first `deny` ends the matter. A project's hooks and plugins run only after you [trust the project](TOOLS_AND_SAFETY.md#project-trust). Proteus uses them as they were when it started, so restart it after you change them.
+Hooks are your own code that Proteus runs at certain moments. They can refuse or change what is about to happen, or tell the model something. There are two kinds: [plugins](#1-in-process-jsts-plugins-hooksts-hooksjs) in JavaScript or TypeScript, and programs that [`hooks.json`](#2-external-json-hooks-hooksjson) names. [Hooks from Claude Code](#hooks-from-claude-code) work, too.
+
+They come from the project, your own folder and `/zip/`, in this order, and run one after the other: first the plugins, then the programs. Each one gets what the ones before it have changed, and the first `deny` ends the matter. Only after a tool has run and at the end of a turn, all of them run in any case. A project's hooks and plugins run only after you [trust the project](TOOLS_AND_SAFETY.md#project-trust). Proteus uses them as they were when it started, so restart it after you change them.
 
 ### Supported Hook Events
 
-`SessionStart`, `SessionEnd`, `PrePrompt`, `PreToolUse`, `PostToolUse`, `PreCompact`, `TurnEnd`, `McpSampling`, `McpElicitation`, `SubagentStart`, `SubagentEnd`, `BackgroundEvent`.
+| Event | When it comes | What a hook can do |
+|---|---|---|
+| `SessionStart` | A session starts, or you open one again | Add text to the system prompt |
+| `SessionEnd` | You leave a session | Nothing, it only gets to know |
+| `PrePrompt` | You send a message | Refuse or change it, or add text to it |
+| `PreToolUse` | The model wants to use a tool | Refuse, change or approve the call, have you asked about it, or add text to its result |
+| `PostToolUse` | A tool has run | Object to the result, change it, or add text to it |
+| `PreCompact` | The conversation is about to be summarized | Refuse that, or add text that the model gets word for word |
+| `TurnEnd` | The model has finished its answer | Refuse that, and then the model goes on with the reason. That works twice per turn |
+| `SubagentStart` | A subagent is about to start | Refuse that, or add text to its system prompt |
+| `SubagentEnd` | A subagent has ended | Nothing, it only gets to know |
+| `McpSampling` | An MCP server wants an answer from the model | Refuse that |
+| `McpElicitation` | An MCP server asks you something | Decline, or answer for you |
+| `BackgroundEvent` | A watcher or a task in the background has news | Refuse or change the turn that starts because of it |
 
 `PrePrompt` runs for each of your messages, but not for a command that you type with `!`. That includes a message that you send during a turn: if a hook denies it, the model doesn't get it and the turn goes on.
 
 `PreToolUse` and `PostToolUse` also run for a command that you type with `!`, as for the `shell` tool. They can refuse it, or change it, and then the model gets the command that really ran, too. `ask` doesn't ask then, because you typed the command.
 
 For autonomous watcher triggers (`watch` with `on_trigger: "turn"`, `/on-fail`, `/on-change`, `/every`, or `proteus watch`), `BackgroundEvent` fires **before** the auto-turn is queued or executed with `auto_turn: true`, `prompt`, `trigger_watcher_id`, `trigger_index`, and `trigger_max` in the payload. Returning a `deny` decision vetoes the auto-turn (logging an audit note instead), and returning `updatedInput` rewrites the prompt sent to the model. Untrusted event fields (`{{summary}}`, `{{match}}`) are passed through `strip_spoofed_tags(..., session_tag)` and fenced inside `<proteus-event ... trust="untrusted-external-output">` blocks.
+
+### What Hooks Get and Answer
+
+The input is a JSON object. A program reads it from `stdin`, and a plugin's handler has it as its argument.
+
+| Fields | At |
+|---|---|
+| `hook_event_name`, `session_id`, `cwd`, `model`, `permission_mode` (`ask`, `auto` or `yolo`) | Almost all events |
+| `tool`, `input` with its arguments, `tool_use_id`, and for a command `shell` | `PreToolUse`, `PostToolUse` |
+| `output`, and `isError` if the call has failed | `PostToolUse` |
+| `prompt` | `PrePrompt` |
+| `output` with the answer, and `stop_hook_active` if a hook has made the model go on before | `TurnEnd` |
+| `source`: `startup`, `resume` or `clear` | `SessionStart` |
+| `reason`: `clear`, `resume` or `other` | `SessionEnd` |
+| `trigger`: `manual` or `auto`, and `custom_instructions` with your text behind `/compact` | `PreCompact` |
+| `agent_id`, `agent_type` | `SubagentStart`, `SubagentEnd`, and everything in a subagent |
+| `input` with `server`, and for a question also with `message` and `requested_schema` | `McpSampling`, `McpElicitation` |
+
+`tool` is a name such as `shell`, `read` or `mcp:github:create_issue`. The arguments always have the names from the description of the tool. So a hook finds the file in `input.path`, even if the model has written `file_path`. The `output` is what the caller gets: when a script calls an MCP tool, [the data](#what-a-server-returns) as JSON, if there is some.
+
+The answer is a JSON object on `stdout`, or what the handler returns. A hook that has nothing to say needs no answer.
+
+| Field | What it does |
+|---|---|
+| `"decision": "deny"`, `"reason"` | Refuses, and gives the reason |
+| `"decision": "ask"`, `"reason"` | Has you asked about the call |
+| `"decision": "allow"` | Approves the call |
+| `"updatedInput"` | Replaces the arguments of the call, or the text of the message |
+| `"updatedOutput"` | Replaces the result |
+| `"extraContext"` | Text for the model |
+| `"action": "accept"` or `"decline"`, `"content"` | Answers the question of an MCP server for you. Only your own hooks can accept |
+| `"continue": false`, `"stopReason"` | Ends the turn. If a tool has just been used, the answer counts as [incomplete](CLI_AND_TUI.md#incomplete-answers) |
+| `"systemMessage"` | A message for you |
+
+- **`ask`** opens the normal approval dialog, with the hook's reason and the real call in it. That one answer also settles the call's own permission check. Deny rules still come first, `yolo` mode answers yes, and without a terminal the call is refused. The answer can't be saved, because the hook asks every time.
+- **`allow`** skips the question about this call, but only if the hook is your own: from your folder, from `--hooks-config`, or packed into the program. A project's hook can't approve anything. `deny` rules still refuse, and `ask` rules and secret files still ask. If another hook changes the call later, the approval no longer counts. `tool_audit` shows such a call as `allow_hook`.
+- **Plain text** that a program prints at `SessionStart`, `PrePrompt` or `PreCompact` is for the model, too, up to 10,000 bytes.
 
 ### 1. In-Process JS/TS Plugins (`hooks/*.ts`, `hooks/*.js`)
 
@@ -200,8 +252,7 @@ export default function (agent) {
 
 Plugins can:
 
-- Intercept hooks and return decisions (`allow`, `ask`, `deny`) or mutate payloads (`updatedInput`, `updatedOutput`). The `output` that `PostToolUse` sees is what the caller gets: when a script calls an MCP tool, [the data](#what-a-server-returns) as JSON, if there is some.
-- `ask` opens the normal approval dialog, with the hook's reason and the real call in it. That one answer also settles the call's own permission check. Deny rules still come first, `yolo` mode answers yes, and without a terminal the call is refused. The answer can't be saved, because the hook asks every time.
+- Handle hook events, with the answers above.
 - Register custom tools (available to both LLM tool calls and Code Mode).
 - Register custom slash commands and status-bar/sidebar slots.
 - Call the tools of MCP servers: `await agent.mcp.call("github", "get_issue", { number: 7 })`.
@@ -212,10 +263,22 @@ All plugins together can use 256 MiB of memory. A call that needs more ends with
 
 ### 2. External JSON Hooks (`hooks.json`)
 
-External hooks receive event JSON on `stdin` and return JSON decisions on `stdout`. Exit code `2` blocks the action using `stderr` as the reason. That works in every shell, also for a program that the hook's command starts, such as `python check.py`.
+`hooks.json` has a list of hooks for each event:
 
-- **Which shell:** the one that [`shell`](CONFIGURATION.md#shell-configuration-windows--posix) names in the settings. On Windows, the default `auto` means `powershell.exe` here, even if the model's commands run in `gash`. On POSIX, hooks run in `/bin/sh` if `shell` isn't set.
-- Supports pipe-separated glob `"matcher"` (e.g. `"shell|mcp:github:*"`).
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "shell|mcp:github:*", "command": "python check.py", "timeoutMs": 20000, "failClosed": true }
+    ]
+  }
+}
+```
+
+Exit code `2` blocks the action using `stderr` as the reason. That works in every shell, also for a program that the hook's command starts, such as `python check.py`.
+
+- **Which shell:** the one that [`shell`](CONFIGURATION.md#shell-configuration-windows--posix) names in the settings. On Windows, the default `auto` means `powershell.exe` here, even if the model's commands run in `gash`. If your hooks are written for bash, set `"shell": "bash"`. On POSIX, hooks run in `/bin/sh` if `shell` isn't set.
+- **Which tools:** `"matcher"` has names with `*` for any text, and `|` between them. The names of Claude Code work, too, such as `Bash` for `shell`.
 - **Time limit:** `"timeoutMs"` (default `10000`). It covers everything from the start of the hook to its end, so a hook that doesn't read its input can't hold up Proteus. On Linux and macOS, programs that the hook has started go on when its time is up.
 - **Strict hooks:** with `"failClosed": true`, a hook that fails refuses what it was asked about. See [When a Hook Fails](#when-a-hook-fails).
 - **When a signal ends Proteus:** if it ends the terminal interface or `proteus watch`, all hooks together have 2 seconds. A call, prompt or subagent that a hook was asked about doesn't go ahead then. If a `PostToolUse` hook isn't done in time, or the signal ends it as well, the output of the call is left out, and the model reads that instead.
@@ -226,20 +289,79 @@ External hooks receive event JSON on `stdin` and return JSON decisions on `stdou
 - Load extra files explicitly with `--hooks-config <path>` (repeatable). They are your own choice, so they run in projects you don't trust too.
 - **A file with a mistake:** if Proteus can't read a `hooks.json`, it doesn't start, because one of the hooks may be there to block something. The error has the line, the column and the reason. An event or a setting that Proteus doesn't know is only a warning, and the other hooks work. So is an entry that can't run, for example without a `"command"`, unless you have named the file with `--hooks-config` or pack it into a program. If such an entry has `"failClosed"`, it refuses everything that it is asked about. A value of `"failClosed"` that makes no sense counts as `true`. A plugin in `hooks/` that doesn't load is also only a warning, and Proteus starts without it. See [Mistakes in Your Files](CONFIGURATION.md#mistakes-in-your-files).
 
+### Hooks from Claude Code
+
+Hooks that were written for [Claude Code](https://code.claude.com/docs/en/hooks) run by its rules. Put them into `hooks.json`, or name the settings file that has them:
+
+```sh
+proteus --hooks-config ~/.claude/settings.json
+```
+
+An entry with a list of `"hooks"` is in Claude Code's format, and one file can have both:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "if": "Bash(git push *)", "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/check-push.sh" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+| Claude Code | Proteus |
+|---|---|
+| `SessionStart`, `SessionEnd`, `PreToolUse`, `PreCompact`, `SubagentStart` | The same names |
+| `UserPromptSubmit` | `PrePrompt` |
+| `PostToolUse`, `PostToolUseFailure` | `PostToolUse`, after a call that has worked or failed |
+| `Stop`, `SubagentStop` | `TurnEnd`, of the main agent or of a subagent |
+| `Elicitation` | `McpElicitation` |
+| `Bash` or `PowerShell`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `WebFetch`, `Agent` | `shell`, `read`, `write`, `edit`, `glob`, `grep`, `web_fetch`, `subagent` |
+| `mcp__github__create_issue` | `mcp:github:create_issue` |
+
+**What works:**
+
+- **When a hook runs:** `"matcher"` with names or a regular expression, and `"if"` with a rule such as `Bash(git push *)`, `Edit(src/**)` or `WebFetch(domain:example.com)`. `"disableAllHooks"` switches off the hooks of its file.
+- **How it runs:** `"command"`, `"args"`, `"shell"`, `"timeout"` in seconds, `"async"` and `"onFailure"`. It starts in the folder of the project, and `CLAUDE_PROJECT_DIR` has its path.
+- **What it gets:** the fields and the parameters of tools have their names there, such as `tool_input.file_path`.
+- **What it answers:** exit code `2`, `decision`, `permissionDecision`, `updatedInput`, `updatedToolOutput`, `additionalContext`, `continue`, `stopReason` and `systemMessage`, and plain text for the model. At `PreCompact`, that text goes to whoever writes the summary. At `SessionStart` with the source `compact`, the model gets it after a summary.
+
+**What is different:**
+
+- **Settings:** Proteus doesn't look for `.claude/settings.json` by itself, and uses only the hooks in it. `"env"` and `"permissions"` don't count.
+- **Missing events:** all that aren't in the table, such as `Notification` and `PermissionRequest`. Proteus names those that your file has when it starts.
+- **Other types:** only hooks with `"type": "command"` run. Proteus reports the others. With `"onFailure": "block"`, they refuse everything that they would be asked about.
+- **Order:** the hooks of an event run one after the other and not at the same time, so each one gets what the ones before it have changed.
+- **Rewritten calls:** if Proteus can't read an `updatedInput`, for example because of other text in front of the JSON, it refuses the call. It never runs the original then.
+- **Approvals:** `allow` counts only in [your own hooks](#what-hooks-get-and-answer), and `defer` is the same as `ask`.
+- **Limits:** `Stop` hooks can make the model go on twice per turn. `SessionEnd` hooks have 10 seconds, unless `"timeout"` says something else.
+- **Exit code `2` at `SubagentStart`** refuses the subagent.
+- **`Elicitation`:** `cancel` counts as `decline`.
+- **`"if"` in PowerShell:** a rule for `Remove-Item` doesn't fit `rm`.
+- **Without effect:** `"once"`, `"statusMessage"`, `suppressOutput`, and what only the screen or the files of Claude Code need, such as `sessionTitle` or `watchPaths`. A hook with `"asyncRewake"` runs in the background, but doesn't wake the model.
+- **Input:** `transcript_path` is empty, and `permission_mode` is `default` or `bypassPermissions`. `prompt_id`, `effort`, `duration_ms` and the lists of tasks are missing.
+
+**On Windows**, these hooks run in bash, because most of them are written for it: in the bash that [`shell`](CONFIGURATION.md#shell-configuration-windows--posix) names, or else in Git Bash or `gash`. If there is none, they run in PowerShell, and then a `PreToolUse` hook that fails refuses the call. With `"shell": "powershell"`, a hook always runs in PowerShell.
+
 ### When a Hook Fails
 
 Proteus reports a hook that doesn't work once per session: on stderr, as a `warning` line with `--output-format jsonl`, and as a notice in the TUI. The message says which hook it is, what has happened, and what follows from it.
 
-- **Failures of a hook in `hooks.json`:** it can't start, ends with another exit code than `0` and `2`, takes longer than `"timeoutMs"`, or gives an answer that Proteus can't read. If that is the time limit of all your hooks on Windows, PowerShell may take that long to start. Then set a higher `"timeoutMs"`, or start the program without a shell.
-- **Failures of a plugin's handler:** it throws an error, takes longer than 10 seconds, runs out of memory, waits for something that never happens, or gives an answer that Proteus can't read.
+- **Failures of a hook in `hooks.json`:** it can't start, ends with another exit code than `0` and `2`, takes longer than `"timeoutMs"` (or `"timeout"` in Claude Code's format), or gives an answer that Proteus can't read. If that is the time limit of all your hooks on Windows, PowerShell may take that long to start. Then set a higher `"timeoutMs"`, or start the program without a shell.
+- **Failures of a plugin's handler:** it throws an error, takes longer than 10 seconds, waits for something that never happens, or gives an answer that Proteus can't read.
 - **What follows:** Proteus goes on without that hook, and all others still run. What it has answered before it failed counts, except for an `allow`. If the answer may be a refusal or a changed call, but can't be read, Proteus refuses the call.
-- **Strict hooks:** every failure refuses what the hook was asked about. Use this for hooks that guard something. In `hooks.json`, it is `"failClosed": true`, and then an answer that is neither empty nor JSON is a failure, too. In a plugin, it is an option of `agent.on`:
+- **Strict hooks:** every failure refuses what the hook was asked about. Use this for hooks that guard something. In `hooks.json`, it is `"failClosed": true`, and then an answer that is neither empty nor JSON is a failure, too. In Claude Code's format, it is `"onFailure": "block"`. In a plugin, it is an option of `agent.on`:
 
   ```ts
   agent.on("PreToolUse", checkCommand, { failClosed: true });
   ```
 
-  When a strict `PostToolUse` hook fails, the tool has already run, so the model gets a note instead of its output. `SessionStart`, `SessionEnd`, `PreCompact` and `SubagentEnd` only tell what happens, so there is nothing to refuse.
+  When a strict `PostToolUse` hook fails, the tool has already run, so the model gets a note instead of its output. `SessionStart`, `SessionEnd` and `SubagentEnd` only tell what happens, so there is nothing to refuse.
 
 ### 3. Native `zero-ape` Hook Tooling (`proteus hook`)
 

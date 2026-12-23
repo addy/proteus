@@ -4,8 +4,10 @@
 #include "core/lock_unless.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
+#include "core/text_regex.hpp"
 #include "core/thread_stack.hpp"
 #include "core/utf8.hpp"
+#include "hooks/claude_code.hpp"
 
 #include "js/js_memory.hpp"
 #include "js/script_clock.hpp"
@@ -38,6 +40,8 @@
 #include <cosmo.h>
 #endif
 
+extern char** environ;
+
 namespace proteus {
 
 const char* hook_event_name(HookEvent ev) {
@@ -58,12 +62,31 @@ const char* hook_event_name(HookEvent ev) {
     return "Unknown";
 }
 
-Result<HookEvent> parse_hook_event(std::string_view name) {
-    const std::string s = trim(name);
-    for (int i = 0; i <= static_cast<int>(kLastHookEvent); ++i) {
-        if (s == hook_event_name(static_cast<HookEvent>(i))) return Result<HookEvent>::Ok(static_cast<HookEvent>(i));
+// Claude Code's names for events that Proteus has, too.
+static const std::vector<std::pair<const char*, HookEventName>>& hook_names_of_claude_code() {
+    static const std::vector<std::pair<const char*, HookEventName>> names{
+        {"UserPromptSubmit", {HookEvent::PrePrompt, HookMoment::MainAgent}},
+        {"PostToolUseFailure", {HookEvent::PostToolUse, HookMoment::AfterFailure}},
+        {"Stop", {HookEvent::TurnEnd, HookMoment::MainAgent}},
+        {"SubagentStop", {HookEvent::TurnEnd, HookMoment::Subagent}},
+        {"Elicitation", {HookEvent::McpElicitation}},
+    };
+    return names;
+}
+
+std::optional<HookEventName> find_hook_event(std::string_view name, bool claude_code) {
+    for (const auto& [theirs, meaning] : hook_names_of_claude_code()) {
+        if (name == theirs) return meaning;
     }
-    return Result<HookEvent>::Err("Unknown hook event: " + s);
+    for (int i = 0; i <= static_cast<int>(kLastHookEvent); ++i) {
+        const HookEvent event = static_cast<HookEvent>(i);
+        if (name != hook_event_name(event)) continue;
+        HookMoment moment = HookMoment::Always;
+        if (claude_code && event == HookEvent::PostToolUse) moment = HookMoment::AfterSuccess;
+        if (claude_code && (event == HookEvent::SessionStart || event == HookEvent::SessionEnd)) moment = HookMoment::MainAgent;
+        return HookEventName{event, moment};
+    }
+    return std::nullopt;
 }
 
 namespace {
@@ -88,14 +111,33 @@ int64_t hook_time_left(int64_t deadline) {
 std::vector<std::string> hook_event_names() {
     std::vector<std::string> out;
     for (int i = 0; i <= static_cast<int>(kLastHookEvent); ++i) out.push_back(hook_event_name(static_cast<HookEvent>(i)));
+    for (const auto& known : hook_names_of_claude_code()) out.push_back(known.first);
     return out;
+}
+
+// Events of Claude Code that Proteus has nothing like.
+static bool hook_event_is_missing(std::string_view name) {
+    static const std::set<std::string_view> names{
+        "Setup", "InstructionsLoaded", "UserPromptExpansion", "PreSkillShellCommand", "MessageDisplay", "PermissionRequest",
+        "PostToolBatch", "PermissionDenied", "Notification", "TaskCreated", "TaskCompleted", "StopFailure", "Interrupt",
+        "TeammateIdle", "ConfigChange", "CwdChanged", "DirectoryAdded", "FileChanged", "WorktreeCreate", "WorktreeRemove",
+        "PostCompact", "PreModelSwitch", "PostModelSwitch", "ElicitationResult",
+    };
+    return names.contains(name);
+}
+
+// At the other events, a hook only gets to know what happens.
+static bool hook_can_refuse(HookEvent ev) {
+    return ev != HookEvent::SessionStart && ev != HookEvent::SessionEnd && ev != HookEvent::SubagentEnd;
 }
 
 // What came of one hook.
 struct HookRun {
-    HookOutcome outcome;
-    std::string failure;      // what went wrong, for "This hook ...", such as "ended with exit code 1"
-    bool unreadable = false;  // it has refused or changed something, but nobody can tell what
+    HookOutcome outcome{};
+    std::string failure{};     // what went wrong, for "This hook ...", such as "ended with exit code 1"
+    bool unreadable = false;   // it has refused or changed something, but nobody can tell what
+    bool other_shell = false;  // it may be for bash, but there is only PowerShell
+    std::string message{};     // for the user
 };
 
 struct HookEngine::Impl {
@@ -219,8 +261,11 @@ void hook_read_answer(HookEvent ev, const std::string& json, HookRun& run) {
         return nullptr;
     };
     HookOutcome& out = run.outcome;
+    run.message = hook_value(find({"systemMessage"})).value_or("");
+    if (yyjson_is_false(find({"continue"}))) out.stop = hook_value(find({"stopReason"})).value_or("");
     if (yyjson_val* decision = find({"decision", "permissionDecision"})) {
-        static const Choices kDecisions{{"allow", "ask", "deny"}, {{"block", "deny"}}};
+        // The last three are from Claude Code. "defer" leaves the decision to somebody else.
+        static const Choices kDecisions{{"allow", "ask", "deny"}, {{"approve", "allow"}, {"block", "deny"}, {"defer", "ask"}}};
         const std::string word = yyjson_is_str(decision) ? kDecisions.find(yyjson_get_str(decision)) : "";
         if (word == "allow") out.action = HookAction::Allow;
         else if (word == "ask") out.action = HookAction::Ask;
@@ -235,26 +280,46 @@ void hook_read_answer(HookEvent ev, const std::string& json, HookRun& run) {
             out.updated_input.reset();
         }
     }
+    if (yyjson_val* action = find({"action"}); action && ev == HookEvent::McpElicitation) {
+        const std::string word = hook_value(action).value_or("");
+        if (word == "accept") {
+            out.action = HookAction::Allow;
+            out.updated_input = hook_value(find({"content"})).value_or("{}");
+        } else if (word == "decline" || word == "cancel") {
+            out.action = HookAction::Deny;
+        } else {
+            unclear("answered with an action that isn't accept, decline or cancel");
+        }
+    }
     out.updated_output = hook_value(find({"updatedOutput"}));
+    if (yyjson_val* output = find({"updatedToolOutput", "updatedMCPToolOutput"})) {
+        out.updated_output = yyjson_is_str(output) ? hook_value(output) : claude_code_output(hook_value(output).value_or(""));
+    }
     for (const char* name : {"extraContext", "additionalContext"}) {
         const std::string text = hook_value(find({name})).value_or("");
         if (!text.empty()) out.extra_context += (out.extra_context.empty() ? "" : "\n") + text;
     }
 }
 
-// Adds what one more hook says. Returns whether that is a refusal, which ends the matter.
-bool hook_combine(HookOutcome& all, HookOutcome one) {
+// Adds what one more hook says.
+void hook_combine(HookOutcome& all, HookOutcome one) {
     all.cut_off = all.cut_off || one.cut_off;
-    if (one.updated_input) all.updated_input = std::move(one.updated_input);
+    if (one.updated_input) {
+        all.updated_input = std::move(one.updated_input);
+        if (all.action == HookAction::Allow) all.action = HookAction::Continue;  // that was about the input before
+    }
+    if (one.stop) all.stop = std::move(one.stop);
     if (one.updated_output) all.updated_output = std::move(one.updated_output);
     if (!one.extra_context.empty()) all.extra_context += (all.extra_context.empty() ? "" : "\n") + one.extra_context;
-    if (one.action == HookAction::Deny || one.action == HookAction::Ask) {
+    if (!one.instructions.empty()) all.instructions += (all.instructions.empty() ? "" : "\n") + one.instructions;
+    if (all.action == HookAction::Deny) {
+        if (one.action == HookAction::Deny && !one.reason.empty()) all.reason += (all.reason.empty() ? "" : "\n") + one.reason;
+    } else if (one.action == HookAction::Deny || one.action == HookAction::Ask) {
         all.action = one.action;
         all.reason = std::move(one.reason);
     } else if (one.action == HookAction::Allow && all.action == HookAction::Continue) {
         all.action = HookAction::Allow;
     }
-    return all.action == HookAction::Deny;
 }
 
 // What the next hook gets after one has changed something, so that it judges what will really happen.
@@ -408,12 +473,12 @@ globalThis.__proteus_handlers = [];
 globalThis.__proteus_tools = {};
 globalThis.__proteus_commands = {};
 
-globalThis.__proteus_create_agent = function(pluginName) {
+globalThis.__proteus_create_agent = function(pluginName, layer) {
   return {
     pluginName,
     on(eventName, fn, options) {
       if (typeof fn !== "function") throw new Error("on requires (event, function)");
-      const number = __plugin_register_hook(String(eventName), String(pluginName), JSON.stringify(options ?? {}));
+      const number = __plugin_register_hook(String(eventName), String(pluginName), JSON.stringify(options ?? {}), layer);
       if (number >= 0) globalThis.__proteus_handlers[number] = fn;
     },
     registerTool(spec) {
@@ -455,8 +520,12 @@ globalThis.__proteus_create_agent = function(pluginName) {
 globalThis.__proteus_fire = async function(number, payloadJson) {
   const res = await globalThis.__proteus_handlers[number](JSON.parse(payloadJson || "{}"));
   if (!res || typeof res !== "object") return "{}";
-  const { decision, reason, updatedInput, updatedOutput, extraContext } = res;
-  return JSON.stringify({ decision, reason, updatedInput, updatedOutput, extraContext });
+  const answer = {};
+  for (const name of ["decision", "reason", "updatedInput", "updatedOutput", "extraContext", "hookSpecificOutput",
+                      "systemMessage", "continue", "stopReason", "action", "content"]) {
+    answer[name] = res[name];
+  }
+  return JSON.stringify(answer);
 };
 
 globalThis.__proteus_exec_tool = async function(name, argsJson) {
@@ -495,18 +564,20 @@ static JSValue js_plugin_set_status_slot(JSContext* ctx, JSValueConst, int argc,
     return JS_UNDEFINED;
 }
 
-// The event, the plugin and the options of agent.on(). Returns the number of the handler, or -1 if there is no such event.
+// The event, the plugin and the options of agent.on(), and the plugin's layer. Returns the number of the handler, or -1 if
+// there is no such event.
 static JSValue js_plugin_register_hook(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     auto* impl = static_cast<HookEngine::Impl*>(JS_GetContextOpaque(ctx));
-    if (!impl || argc < 3) return JS_NewInt32(ctx, -1);
-    PluginHandler handler{.plugin = js_to_str(ctx, argv[1])};
-    const std::string name = js_to_str(ctx, argv[0]), about = "Plugin '" + handler.plugin + "': ";
-    const auto ev = parse_hook_event(name);
-    if (!ev.ok()) {
+    int32_t layer = 0;
+    if (!impl || argc < 4 || JS_ToInt32(ctx, &layer, argv[3]) != 0) return JS_NewInt32(ctx, -1);
+    PluginHandler handler{.plugin = js_to_str(ctx, argv[1]), .event_name = js_to_str(ctx, argv[0]), .layer = static_cast<Layer>(layer)};
+    const std::string &name = handler.event_name, about = "Plugin '" + handler.plugin + "': ";
+    const auto known = find_hook_event(name);
+    if (!known) {
         impl->engine->report(about + "There is no hook event \"" + printable_line(name) + "\"." + did_you_mean(name, hook_event_names()));
         return JS_NewInt32(ctx, -1);
     }
-    handler.event = *ev.value;
+    handler.event = *known;
     const JsonFile options("the options", js_to_str(ctx, argv[2]));
     size_t i = 0, n = 0;
     yyjson_val* option = nullptr;
@@ -785,7 +856,7 @@ Status HookEngine::ensure_js_runtime_locked() {
     JS_SetPropertyStr(impl_->ctx, g, "__plugin_set_status_slot",
                       JS_NewCFunction(impl_->ctx, js_plugin_set_status_slot, "__plugin_set_status_slot", 2));
     JS_SetPropertyStr(impl_->ctx, g, "__plugin_register_hook",
-                      JS_NewCFunction(impl_->ctx, js_plugin_register_hook, "__plugin_register_hook", 3));
+                      JS_NewCFunction(impl_->ctx, js_plugin_register_hook, "__plugin_register_hook", 4));
     JS_SetPropertyStr(impl_->ctx, g, "__plugin_get_env",
                       JS_NewCFunction(impl_->ctx, js_plugin_get_env, "__plugin_get_env", 1));
     JS_SetPropertyStr(impl_->ctx, g, "__plugin_register_tool",
@@ -866,7 +937,7 @@ Status HookEngine::load_js_plugin_source(const std::string& plugin_name,
         "(() => {\n",
         "\n})();\n"
         "if (typeof globalThis.__proteus_default === 'function') {\n"
-        "  globalThis.__proteus_default(globalThis.__proteus_create_agent(\"" + plugin_name + "\"));\n"
+        "  globalThis.__proteus_default(globalThis.__proteus_create_agent(\"" + plugin_name + "\", " + std::to_string(static_cast<int>(layer)) + "));\n"
         "}\n",
         "globalThis.__proteus_default"};
     JSValue v = eval_script(impl_->ctx, source_code, frame, display_path.c_str());
@@ -900,23 +971,21 @@ void HookEngine::report(const std::string& text) const {
     else untold_.push_back(text);
 }
 
-HookOutcome HookEngine::outcome_of(HookRun run, HookEvent ev, const std::string& hook, const std::string& id, bool fail_closed) const {
-    if (run.outcome.cut_off && fail_closed && run.outcome.action != HookAction::Deny) {
+HookOutcome HookEngine::outcome_of(HookRun run, HookEvent ev, const std::string& hook, const std::string& id, const std::string& strict) const {
+    if (run.outcome.cut_off && !strict.empty() && run.outcome.action != HookAction::Deny) {
         run.outcome.action = HookAction::Deny;
         run.outcome.reason = hook + " wasn't done when Proteus ended.";
     }
     if (run.failure.empty()) return std::move(run.outcome);
-    // The others only tell what happens. And at the end of a turn, a refusal means that the model has to go on, but it can't
-    // do anything about a broken hook.
-    const bool can_refuse = ev != HookEvent::SessionStart && ev != HookEvent::SessionEnd && ev != HookEvent::PreCompact && ev != HookEvent::SubagentEnd;
+    // At the end of a turn, a refusal means that the model has to go on, but it can't do anything about a broken hook.
     const bool may_have = run.unreadable && ev != HookEvent::TurnEnd;
-    const bool refuses = run.outcome.action == HookAction::Deny || (can_refuse && (fail_closed || may_have));
+    const bool refuses = run.outcome.action == HookAction::Deny || (hook_can_refuse(ev) && (!strict.empty() || may_have));
     std::string what = hook + " " + run.failure;
     if (!what.ends_with('.')) what += '.';
     const bool answered = run.outcome.action != HookAction::Continue || run.outcome.updated_input || run.outcome.updated_output;
     std::string so = " Proteus goes on without it";
     if (refuses && run.outcome.action != HookAction::Deny) {
-        so = fail_closed ? " It has \"failClosed\", so Proteus refuses what it was asked about" : " Its answer may be a refusal or a change, so Proteus takes it as a no";
+        so = strict.empty() ? " Its answer may be a refusal or a change, so Proteus takes it as a no" : " " + strict + ", so Proteus refuses what it was asked about";
     } else if (answered) {
         so = " Proteus takes the answer that it gave before";
     }
@@ -928,12 +997,13 @@ HookOutcome HookEngine::outcome_of(HookRun run, HookEvent ev, const std::string&
         run.outcome.action = HookAction::Deny;
         run.outcome.reason = what;
         // What a tool has done is done. But its output has not been checked, so the model doesn't get it.
-        if (ev == HookEvent::PostToolUse) run.outcome.updated_output = "The output of this call is withheld. " + what;
+        if (ev == HookEvent::PostToolUse) run.outcome.updated_output = "The output of this call is withheld.";
     }
     return std::move(run.outcome);
 }
 
 void HookEngine::add_shell_hook(ShellHookSpec spec) {
+    if (spec.event_name.empty()) spec.event_name = hook_event_name(spec.event);
     std::lock_guard<std::mutex> lk(registered_.mu);
     registered_.shell_hooks.push_back(std::move(spec));
 }
@@ -951,40 +1021,99 @@ Status HookEngine::load_hooks_json_explicit(const std::string& path, std::vector
 
 namespace {
 
+// Reads "args", which a program gets as they are, without a shell.
+bool hooks_read_args(yyjson_val* list, std::vector<std::string>& args) {
+    size_t i = 0, n = 0;
+    yyjson_val* arg = nullptr;
+    yyjson_arr_foreach(list, i, n, arg) {
+        if (yyjson_is_str(arg)) args.emplace_back(yyjson_get_str(arg));
+    }
+    return yyjson_is_arr(list) && args.size() == n;
+}
+
 // Reads one hook of a hooks.json. `which` says where it is: "hooks.json, line 2, column 13: entry 1 of "PreToolUse"".
 void hooks_read_entry(const JsonFile& file, yyjson_val* entry, const std::string& which, ShellHookSpec spec, HooksFile& out) {
-    if (!yyjson_is_obj(entry)) {
-        out.unusable.push_back(which + " isn't an object, from { to }, so it can't run.");
-        return;
-    }
     yyjson_obj_iter names = yyjson_obj_iter_with(entry);
     if (yyjson_val* first = yyjson_obj_iter_next(&names)) spec.place = file.place(first);
-    const auto cant_run = [&](const char* why) { spec.problem = std::string("can't run, because ") + why; };
+    const auto cant_run = [&](const std::string& why) { spec.problem = "can't run, because " + why; };
 
     JsonSettings from(file, entry, out.mistakes);
     if (yyjson_val* command = from.any("command"); yyjson_is_str(command)) spec.command = yyjson_get_str(command);
     else cant_run("it has no \"command\"");
-    from.text("matcher", spec.matcher);
-    if (const auto n = from.number("timeoutMs", 1, INT32_MAX)) spec.timeout_ms = static_cast<int>(*n);
-    // Whoever writes this wants the hook to block. So it does if it isn't clear what the value means.
-    spec.fail_closed = from.any("failClosed") != nullptr;
-    from.flag("failClosed", spec.fail_closed);
-    bool direct = false, shell = false;
-    const bool says_shell = from.flag("shell", shell), says_direct = from.flag("direct", direct);
-    if (says_direct || says_shell) spec.exec_mode = (says_direct ? direct : !shell) ? HookExecMode::Direct : HookExecMode::Shell;
-    if (yyjson_val* args = from.any("args")) {
-        size_t i = 0, n = 0;
-        yyjson_val* arg = nullptr;
-        yyjson_arr_foreach(args, i, n, arg) {
-            if (yyjson_is_str(arg)) spec.args.emplace_back(yyjson_get_str(arg));
+    bool runs = true;        // at some time
+    bool other_type = false;  // of Claude Code's hooks
+    if (!spec.claude_code) {
+        from.text("matcher", spec.matcher);
+        if (const auto n = from.number("timeoutMs", 1, INT32_MAX)) spec.timeout_ms = static_cast<int>(*n);
+        // Whoever writes this wants the hook to block. So it does if it isn't clear what the value means.
+        spec.fail_closed = from.any("failClosed") != nullptr;
+        from.flag("failClosed", spec.fail_closed);
+        bool direct = false, shell = false;
+        const bool says_shell = from.flag("shell", shell), says_direct = from.flag("direct", direct);
+        if (says_direct || says_shell) spec.exec_mode = (says_direct ? direct : !shell) ? HookExecMode::Direct : HookExecMode::Shell;
+    } else {
+        std::string type = "command", on_failure = "continue";
+        from.text("type", type);
+        other_type = type != "command";
+        if (other_type) cant_run("Proteus only has hooks with the \"type\" \"command\"");
+        const auto seconds = from.number("timeout", 1, INT32_MAX / 1000);
+        spec.timeout_ms = seconds ? static_cast<int>(*seconds) * 1000 : spec.event == HookEvent::SessionEnd ? 10000 : spec.event == HookEvent::PrePrompt ? 30000 : 600000;
+        bool wakes = false;
+        from.flag("async", spec.in_background);
+        if (from.flag("asyncRewake", wakes)) spec.in_background |= wakes;
+        // As with "failClosed" above. Hooks at the end of a turn and in the background never refuse because they fail.
+        const bool says_on_failure = from.any("onFailure") != nullptr;
+        static const Choices kOnFailure{{"block", "continue"}};
+        if (says_on_failure && !from.choice("onFailure", on_failure, kOnFailure)) on_failure = "block";
+        spec.fail_closed = on_failure == "block" && spec.event != HookEvent::TurnEnd && !spec.in_background;
+        spec.may_fail = says_on_failure && on_failure == "continue";
+        if (from.text("if", spec.condition)) {
+            runs = spec.event == HookEvent::PreToolUse || spec.event == HookEvent::PostToolUse;
+            if (!runs) from.wrong("is only for hooks of tools, so this hook never runs.");
+            else if (!is_hook_condition(spec.condition)) cant_run("its \"if\" isn't a rule such as \"Bash(git push *)\"");
         }
-        if (!yyjson_is_arr(args) || spec.args.size() != n) cant_run("its \"args\" aren't a list of texts, from [ to ]");
-        else if (spec.exec_mode == HookExecMode::Shell) cant_run("a shell takes no \"args\", so one of the two has to go");
+        if (yyjson_val* shell = from.any("shell")) {
+            spec.shell = yyjson_is_str(shell) ? yyjson_get_str(shell) : "";
+            if (spec.shell != "bash" && spec.shell != "powershell") cant_run("its \"shell\" isn't \"bash\" or \"powershell\"");
+        }
+        // A program in /zip can't run in a shell.
+        spec.exec_mode = spec.command.starts_with("/zip/") ? HookExecMode::Auto : HookExecMode::Shell;
+        (void)from.any("statusMessage");
+        (void)from.any("once");
+    }
+    if (yyjson_val* args = from.any("args")) {
+        if (!hooks_read_args(args, spec.args)) cant_run("its \"args\" aren't a list of texts, from [ to ]");
+        else if (!spec.claude_code && spec.exec_mode == HookExecMode::Shell) cant_run("a shell takes no \"args\", so one of the two has to go");
         spec.exec_mode = HookExecMode::Direct;
     }
-    from.check_names();
-    if (!spec.problem.empty()) out.unusable.push_back(which + " " + spec.problem + ".");
+    if (!other_type) from.check_names();
+    if (!runs) return;
+    // Nothing is wrong with a hook of another type. The file can be there for Claude Code, too.
+    if (!spec.problem.empty()) (other_type ? out.mistakes : out.unusable).push_back(which + " " + spec.problem + ".");
     if (spec.problem.empty() || spec.fail_closed) out.hooks.push_back(std::move(spec));
+}
+
+// Reads some hooks in the format of Claude Code: {"matcher": "Bash", "hooks": [{"type": "command", "command": "guard.sh"}]}
+void hooks_read_group(const JsonFile& file, yyjson_val* group, const std::string& which, ShellHookSpec spec, HooksFile& out) {
+    spec.claude_code = true;
+    JsonSettings from(file, group, out.mistakes);
+    from.text("matcher", spec.matcher);
+    yyjson_val* hooks = from.any("hooks");
+    from.check_names();
+    if (!yyjson_is_arr(hooks)) {
+        out.unusable.push_back(which + " has \"hooks\" that aren't a list, from [ to ], so they can't run.");
+        return;
+    }
+    if (TextRegex regex; !spec.matcher.empty() && spec.matcher != "*" && !regex.compile(spec.matcher, false).ok()) {
+        spec.problem = "can't run, because the \"matcher\" isn't a regular expression";
+    }
+    size_t i = 0, n = 0;
+    yyjson_val* hook = nullptr;
+    yyjson_arr_foreach(hooks, i, n, hook) {
+        const std::string it = which + ", hook " + std::to_string(i + 1);
+        if (yyjson_is_obj(hook)) hooks_read_entry(file, hook, it, spec, out);
+        else out.unusable.push_back(it + " isn't an object, from { to }, so it can't run.");
+    }
 }
 
 }  // namespace
@@ -993,9 +1122,10 @@ Result<HooksFile> parse_hooks_json(const std::string& json, const std::string& p
     HooksFile out;
     const JsonFile file(printable_path(path), json);
     if (!file.root()) return Result<HooksFile>::Err(file.problem());
+    if (yyjson_is_true(yyjson_obj_get(file.root(), "disableAllHooks"))) return Result<HooksFile>::Ok(std::move(out));
 
-    const auto read_event = [&](yyjson_val* name, HookEvent event, yyjson_val* entries) {
-        const std::string quoted = std::string("\"") + hook_event_name(event) + "\"";
+    const auto read_event = [&](yyjson_val* name, yyjson_val* entries) {
+        const std::string event = yyjson_get_str(name), quoted = "\"" + event + "\"";
         if (!yyjson_is_arr(entries)) {
             out.unusable.push_back(file.place(name) + ": " + quoted + " has to be a list, from [ to ]. Its hooks can't run.");
             return;
@@ -1003,21 +1133,36 @@ Result<HooksFile> parse_hooks_json(const std::string& json, const std::string& p
         size_t i = 0, n = 0;
         yyjson_val* entry = nullptr;
         yyjson_arr_foreach(entries, i, n, entry) {
+            const std::string which = file.place(name) + ": entry " + std::to_string(i + 1) + " of " + quoted;
+            if (!yyjson_is_obj(entry)) {
+                out.unusable.push_back(which + " isn't an object, from { to }, so it can't run.");
+                continue;
+            }
+            const bool group = yyjson_obj_get(entry, "hooks") != nullptr;
+            const HookEventName meaning = *find_hook_event(event, group);
             ShellHookSpec spec;
-            spec.event = event;
+            spec.event = meaning.event;
+            spec.moment = meaning.moment;
+            spec.event_name = event;
             spec.layer = layer;
-            hooks_read_entry(file, entry, file.place(name) + ": entry " + std::to_string(i + 1) + " of " + quoted, std::move(spec), out);
+            (group ? hooks_read_group : hooks_read_entry)(file, entry, which, std::move(spec), out);
         }
     };
+    std::vector<std::string> missing;
     const auto read_events = [&](yyjson_val* events, const std::vector<std::string>& names) {
         size_t i = 0, n = 0;
         yyjson_val* name = nullptr;
         yyjson_val* entries = nullptr;
         yyjson_obj_foreach(events, i, n, name, entries) {
             if (yyjson_is_null(entries)) continue;
-            const auto event = parse_hook_event(yyjson_get_str(name));
-            if (event.ok()) read_event(name, *event.value, entries);
-            else if (!names.empty() && !is_note(name)) out.mistakes.push_back(file.unknown(name, "hook event", names));
+            const std::string event = yyjson_get_str(name);
+            if (find_hook_event(event)) {
+                read_event(name, entries);
+            } else if (hook_event_is_missing(event)) {
+                if (yyjson_arr_size(entries) > 0) missing.push_back("\"" + event + "\"");
+            } else if (!names.empty() && !is_note(name)) {
+                out.mistakes.push_back(file.unknown(name, "hook event", names));
+            }
         }
     };
 
@@ -1038,6 +1183,10 @@ Result<HooksFile> parse_hooks_json(const std::string& json, const std::string& p
         names.push_back("hooks");
     }
     read_events(file.root(), names);
+    if (!missing.empty()) {
+        out.mistakes.push_back(printable_path(path) + ": Proteus has no event " + list_words(missing) + ", so the hooks for " +
+                               (missing.size() == 1 ? "it" : "these") + " never run.");
+    }
     return Result<HooksFile>::Ok(std::move(out));
 }
 
@@ -1082,6 +1231,56 @@ Status HookEngine::load_from_overlay(const OverlayFS& overlay,
     return Status::Err(problems + "Proteus doesn't start without its hooks, because one of them may be there to block something.");
 }
 
+namespace {
+
+// Everything that Proteus has in its environment, and one variable more.
+std::vector<std::string> hook_environment(const std::string& name, const std::string& value) {
+    std::vector<std::string> out;
+    for (char** entry = environ; entry && *entry; ++entry) {
+        if (!std::string_view(*entry).starts_with(name + "=")) out.emplace_back(*entry);
+    }
+    out.push_back(name + "=" + value);
+    return out;
+}
+
+std::string hook_replace(std::string text, std::string_view what, std::string_view with) {
+    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + with.size())) text.replace(at, what.size(), with);
+    return text;
+}
+
+// The shell for a hook that was written for Claude Code. That is bash, unless the hook names PowerShell or Windows has no
+// bash. `own` is the user's setting.
+ResolvedShell hook_shell_of_claude_code(const std::string& wanted, const std::string& own, bool windows, bool& other_shell) {
+    if (wanted != "powershell") {
+        if (!windows) return {"/bin/sh", {"-c"}, "sh", "/bin/sh"};
+        const ResolvedShell mine = resolve_shell_spec(own, true);
+        if ((mine.kind == "bash" || mine.kind == "sh") && !is_wsl_bash(mine.program)) return mine;
+        if (const std::string bash = find_windows_bash("bash"); !bash.empty()) return {bash, {"-c"}, "bash", bash};
+        if (find_program("gash.exe").ok()) return resolve_shell_spec("gash", true);
+        other_shell = true;
+    }
+    const bool newer = find_program(windows ? "pwsh.exe" : "pwsh").ok();
+    return resolve_shell_spec(newer || !windows ? "pwsh" : "powershell", windows);
+}
+
+// Whether there is an answer behind other text, such as the messages of a program that the hook has called.
+bool hook_answer_is_hidden(std::string_view printed) {
+    const size_t at = printed.find("\n{");
+    if (at == std::string_view::npos) return false;
+    printed.remove_prefix(at);
+    return printed.find("ecision\"") != std::string_view::npos || printed.find("\"updated") != std::string_view::npos;
+}
+
+// The text of a hook that the model gets to read.
+std::string hook_context(const std::string& printed) {
+    constexpr size_t kMost = 10000;
+    if (printed.size() <= kMost) return printed;
+    return printed.substr(0, utf8_complete_length(std::string_view(printed).substr(0, kMost))) +
+           "\n[The hook has printed more. These are the first " + std::to_string(kMost) + " bytes.]";
+}
+
+}  // namespace
+
 HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string& payload_json) const {
     // The time limit covers all of it: starting the hook, writing its input and waiting for its end.
     const int limit_ms = spec.timeout_ms > 0 ? spec.timeout_ms : 10000;
@@ -1096,12 +1295,15 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
         }
         int& operator[](int end) { return fds[end]; }
     } in_pipe, out_pipe, err_pipe;
-    const auto cant_start = [](const std::string& why) { return HookRun{.failure = "can't start: " + why}; };
+    bool other_shell = false;
+    const auto cant_start = [&](const std::string& why) { return HookRun{.failure = "can't start: " + why, .other_shell = other_shell}; };
     if (!open_pipe(in_pipe.fds) || !open_pipe(out_pipe.fds) || !open_pipe(err_pipe.fds)) return cant_start(std::strerror(errno));
 
     std::vector<std::string> argv_s;
     std::string raw_arguments, temp_script;
     const bool is_win = hooks_is_windows_host();
+    // Claude Code's hooks find the files of the project with this.
+    const std::string placeholder = "${CLAUDE_PROJECT_DIR}", project = native_path(project_dir_);
     if (should_direct_exec_hook(spec, is_win)) {
         std::string prog = trim(spec.command);
         if (prog.starts_with("/zip/")) {
@@ -1112,8 +1314,15 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
         argv_s.reserve(1 + spec.args.size());
         argv_s.push_back(std::move(prog));
         for (const auto& a : spec.args) argv_s.push_back(a);
-    } else if (is_win || !shell_.empty()) {
-        auto call = prepare_shell_call(resolve_shell_spec(shell_, is_win), spec.command, "", is_win);
+        if (spec.claude_code) {
+            for (std::string& a : argv_s) a = hook_replace(a, placeholder, project);
+        }
+    } else if (spec.claude_code || is_win || !shell_.empty()) {
+        const ResolvedShell shell = spec.claude_code ? hook_shell_of_claude_code(spec.shell, shell_, is_win, other_shell) : resolve_shell_spec(shell_, is_win);
+        std::string command = spec.command;
+        const bool powershell = shell.kind == "powershell" || shell.kind == "pwsh";
+        if (spec.claude_code && powershell) command = hook_replace(command, placeholder, "${env:CLAUDE_PROJECT_DIR}");
+        auto call = prepare_shell_call(shell, command, "", is_win);
         if (!call.ok()) return cant_start(call.error->message);
         argv_s = std::move(call.value->argv);
         raw_arguments = std::move(call.value->raw_arguments);
@@ -1131,10 +1340,17 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
     start.argv = argv_s;
     start.raw_arguments = raw_arguments;
     start.in = in_pipe[0];
-    start.out = out_pipe[1];
-    start.err = err_pipe[1];
+    // Nobody reads what a hook in the background prints.
+    start.out = spec.in_background ? -1 : out_pipe[1];
+    start.err = spec.in_background ? -1 : err_pipe[1];
+    if (spec.claude_code && !project.empty()) {
+        start.env = hook_environment("CLAUDE_PROJECT_DIR", project);
+        struct stat there {};
+        if (stat(project_dir_.c_str(), &there) == 0 && S_ISDIR(there.st_mode)) start.cwd = project_dir_;
+    }
     // Without a group of its own: a hook may ask something on the terminal, and only the group of
     // Proteus can read from it.
+    start.own_group = spec.in_background;
     auto started = start_program(start);
     in_pipe.shut(0);
     out_pipe.shut(1);
@@ -1148,14 +1364,25 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
 
     // Another thread writes the input, because a hook can read it slowly or not at all. It ends when
     // the hook does, and nothing waits for it.
-    std::thread([fd = std::exchange(in_pipe[1], -1), input = payload_json] {
+    const auto write_input = [fd = std::exchange(in_pipe[1], -1), input = payload_json] {
         for (size_t sent = 0; sent < input.size();) {
             const ssize_t n = write(fd, input.data() + sent, input.size() - sent);
             if (n > 0) sent += static_cast<size_t>(n);
             else if (n == 0 || errno != EINTR) break;
         }
         close(fd);
-    }).detach();
+    };
+    if (spec.in_background) {
+        started.value->outlive_us();
+        std::thread([write_input, pid, program = std::move(*started.value), script = std::exchange(temp_script, "")] {
+            write_input();
+            int status = 0;
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            if (!script.empty()) std::remove(script.c_str());
+        }).detach();
+        return {};
+    }
+    std::thread(write_input).detach();
 
     fcntl(out_pipe[0], F_SETFL, fcntl(out_pipe[0], F_GETFL, 0) | O_NONBLOCK);
     fcntl(err_pipe[0], F_SETFL, fcntl(err_pipe[0], F_GETFL, 0) | O_NONBLOCK);
@@ -1272,18 +1499,32 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
     const bool asked_to_end = number == SIGHUP || number == SIGINT || number == SIGQUIT || number == SIGTERM;
     for (int i = 0; i < 100 && asked_to_end && !timed_out && !ends_soon(); ++i) usleep(5000);
 
-    HookRun run;
+    HookRun run{.other_shell = other_shell};
+    const HookEvent ev = spec.event;
+    const bool about_tools = ev == HookEvent::PreToolUse || ev == HookEvent::PostToolUse;
     if (answer.starts_with('{')) {
-        hook_read_answer(spec.event, answer, run);
-    } else if (spec.fail_closed && !answer.empty()) {
+        hook_read_answer(ev, answer, run);
+    } else if (about_tools && hook_answer_is_hidden(answer)) {
+        run.failure = "printed other text before its answer in JSON: " + hook_words(answer);
+        run.unreadable = true;
+    } else if (ev == HookEvent::PrePrompt || ev == HookEvent::SessionStart || ev == HookEvent::PreCompact) {
+        if (exit_code == 0 && !timed_out) run.outcome.extra_context = hook_context(answer);
+    } else if (spec.fail_closed && !spec.claude_code && !answer.empty()) {
         yyjson_doc* json = yyjson_read(answer.data(), answer.size(), 0);
         if (!json) run.failure = "didn't answer in JSON: " + hook_words(answer);
         yyjson_doc_free(json);
     }
+    // Python and others also end with 2 if there is no such script. The model would have to go on because of that.
+    const bool no_script = ev == HookEvent::TurnEnd && answer.empty() && (errors.find("No such file") != std::string::npos || errors.find("can't open") != std::string::npos);
     // Exit code 2 refuses, also if something that the hook has started keeps its output open until the time is up.
-    if (exit_code == 2 && (wrapper_reaped_before_timeout || !timed_out)) {
+    if (exit_code == 2 && (wrapper_reaped_before_timeout || !timed_out) && hook_can_refuse(ev) && !no_script) {
         const std::string reason = run.outcome.action == HookAction::Deny ? run.outcome.reason : "";
-        run = {.outcome = {.action = HookAction::Deny, .reason = !reason.empty() ? reason : !errors.empty() ? errors : "Blocked by shell hook (exit 2)"}};
+        const std::string context = run.failure.empty() ? run.outcome.extra_context : "";
+        run = {.outcome = {.action = HookAction::Deny,
+                           .reason = !reason.empty() ? reason : !errors.empty() ? errors : "Blocked by shell hook (exit 2)",
+                           .extra_context = context,
+                           .stop = run.outcome.stop},
+               .message = run.message};
         return run;
     }
     // Proteus ends, which isn't the hook's mistake. But nobody knows what it would have done.
@@ -1294,7 +1535,8 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
         return run;
     }
     if (timed_out) {
-        run.failure = "timed out after " + hook_limit_text(limit_ms) + ", so Proteus has stopped it. Its \"timeoutMs\" sets this limit";
+        run.failure = "timed out after " + hook_limit_text(limit_ms) + ", so Proteus has stopped it. Its " + (spec.claude_code ? "\"timeout\"" : "\"timeoutMs\"") +
+                      " sets this limit";
     } else if (exit_code != 0) {
         const std::string why = hook_words(hook_errors_without_source(errors));
         run.failure = "ended with exit code " + std::to_string(exit_code) + (why.empty() ? "" : ": " + why);
@@ -1304,24 +1546,118 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
     return run;
 }
 
+std::string add_hook_facts(const std::string& payload, const std::vector<std::pair<std::string, std::string>>& facts) {
+    if (!payload.starts_with('{')) return payload;
+    std::string added;
+    for (const auto& [name, value] : facts) {
+        if (!value.empty()) added += json_quoted(name) + ":" + json_quoted(value) + ",";
+    }
+    const std::string rest = payload.substr(1);
+    if (!added.empty() && trim(rest).starts_with('}')) added.pop_back();
+    return "{" + added + rest;
+}
+
+std::optional<HookVerdict> verdict_of(const HookOutcome& before) {
+    if (before.action == HookAction::Ask) return HookVerdict{false, before.reason};
+    if (before.action == HookAction::Allow) return HookVerdict{true};
+    return std::nullopt;
+}
+
+std::string output_after_hooks(std::string output, const HookOutcome& before, const HookOutcome& after) {
+    if (after.cut_off) {
+        output = "[This call may have been carried out. Its output isn't shown, because a hook was stopped before it was done with it]";
+    } else if (after.updated_output) {
+        output = *after.updated_output;
+    }
+    const auto add = [&](const std::string& text) {
+        if (!text.empty()) output += (output.empty() ? "" : "\n\n") + text;
+    };
+    if (after.action == HookAction::Deny && !after.reason.empty()) add("A hook objects to this: " + after.reason);
+    add(before.extra_context);
+    add(after.extra_context);
+    return output;
+}
+
+namespace {
+
+// What the names of some events depend on.
+struct HookSituation {
+    std::string tool, shell;
+    bool failed = false;  // the tool
+    bool in_subagent = false;
+    bool compacted = false;
+
+    HookSituation(HookEvent ev, const std::string& payload) {
+        yyjson_doc* doc = yyjson_read(payload.data(), payload.size(), 0);
+        yyjson_val* facts = yyjson_doc_get_root(doc);
+        tool = json_str(facts, "tool");
+        shell = json_str(facts, "shell");
+        failed = json_bool(facts, "isError");
+        in_subagent = !json_str(facts, "agent_id").empty();
+        compacted = ev == HookEvent::SessionStart && json_str(facts, "source") == "compact";
+        yyjson_doc_free(doc);
+    }
+    bool is(HookMoment moment) const {
+        switch (moment) {
+            case HookMoment::Always: return true;
+            case HookMoment::AfterSuccess: return !failed;
+            case HookMoment::AfterFailure: return failed;
+            case HookMoment::MainAgent: return !in_subagent;
+            case HookMoment::Subagent: return in_subagent;
+        }
+        return true;
+    }
+};
+
+// Gives the arguments of a call their documented names, so that a hook finds "command" whatever the model has called it.
+std::string hook_with_usual_args(const std::string& payload, const std::string& tool) {
+    yyjson_doc* doc = yyjson_read(payload.data(), payload.size(), 0);
+    const std::string args = json_str(yyjson_doc_get_root(doc), "args");
+    yyjson_doc_free(doc);
+    const std::string usual = usual_tool_args(tool, args);
+    return usual == args ? payload : hook_next_payload(HookEvent::PreToolUse, payload, {.updated_input = usual});
+}
+
+}  // namespace
+
 HookOutcome HookEngine::fire(HookEvent ev,
                              const std::string& payload_json,
                              const std::string& match_subject,
                              const std::function<bool()>& should_cancel) {
     HookOutcome combined;
-    std::string cur_payload = payload_json;
-    // Returns whether that settles the matter.
-    const auto add = [&](HookOutcome one) {
+    const HookSituation now(ev, payload_json);
+    const bool about_tools = ev == HookEvent::PreToolUse || ev == HookEvent::PostToolUse;
+    std::string cur_payload = about_tools ? hook_with_usual_args(payload_json, now.tool) : payload_json;
+    // Returns whether that settles the matter. What has happened already goes to all hooks.
+    const auto add = [&](HookOutcome one, Layer layer) {
+        // What comes with a project can't approve anything.
+        if (one.action == HookAction::Allow && layer == Layer::Project) one.action = HookAction::Continue;
+        const bool too_late = ev == HookEvent::PostToolUse || ev == HookEvent::TurnEnd || !hook_can_refuse(ev);
+        if (one.stop && !too_late && one.action != HookAction::Deny) {
+            one.action = HookAction::Deny;
+            one.reason = one.stop->empty() ? "it wants Proteus to stop here" : *one.stop;
+        }
+        if (ev == HookEvent::PreToolUse && one.updated_input) one.updated_input = usual_tool_args(now.tool, *one.updated_input);
         cur_payload = hook_next_payload(ev, cur_payload, one);
-        return hook_combine(combined, std::move(one));
+        hook_combine(combined, std::move(one));
+        return combined.action == HookAction::Deny && ev != HookEvent::PostToolUse && ev != HookEvent::TurnEnd;
+    };
+    const auto tell = [&](const std::string& event, const std::string& message) {
+        if (!message.empty()) report("A hook for " + event + " says: " + sanitize_terminal_preview(trim(message)));
     };
 
     std::vector<std::pair<size_t, PluginHandler>> handlers;  // with their numbers
     std::vector<ShellHookSpec> matching;
     {
+        std::vector<std::string> names{match_subject};
+        if (about_tools) {
+            for (auto& name : claude_code_tool_names(now.tool, now.shell)) names.push_back(std::move(name));
+        }
         std::lock_guard<std::mutex> lk(registered_.mu);
         for (size_t i = 0; i < registered_.handlers.size(); ++i) {
-            if (registered_.handlers[i].event == ev) handlers.emplace_back(i, registered_.handlers[i]);
+            const PluginHandler& handler = registered_.handlers[i];
+            // After a compaction, the context of the session is still there. Only Claude Code's hooks want to know about it.
+            if (handler.event.event == ev && now.is(handler.event.moment) && !now.compacted) handlers.emplace_back(i, handler);
         }
         // A server's question can't wait for a plugin that is waiting for that server.
         const bool is_question = ev == HookEvent::McpSampling || ev == HookEvent::McpElicitation;
@@ -1332,7 +1668,10 @@ HookOutcome HookEngine::fire(HookEvent ev,
             return combined;
         }
         for (const auto& s : registered_.shell_hooks) {
-            if (s.event == ev && matcher_matches(s.matcher, match_subject)) matching.push_back(s);
+            const bool fits = s.claude_code || (!now.compacted && std::any_of(names.begin(), names.end(), [&](const std::string& name) {
+                                  return matcher_matches(s.matcher, name);
+                              }));
+            if (s.event == ev && now.is(s.moment) && fits) matching.push_back(s);
         }
     }
 
@@ -1340,7 +1679,8 @@ HookOutcome HookEngine::fire(HookEvent ev,
     if (!handlers.empty()) {
         const auto lk = lock_unless(mu_, should_cancel);
         for (const auto& [number, handler] : handlers) {
-            auto res = lk ? call_js_locked("__proteus_fire", std::to_string(number), cur_payload, event_limit_ms_, should_cancel) : hook_cancelled();
+            const std::string input = add_hook_facts(cur_payload, {{"hook_event_name", handler.event_name}});
+            auto res = lk ? call_js_locked("__proteus_fire", std::to_string(number), input, event_limit_ms_, should_cancel) : hook_cancelled();
             if (!res.ok() && (ends_soon() || res.error->code == kHookCancelled)) {
                 combined.cut_off = true;  // that isn't the plugin's fault
                 break;
@@ -1350,17 +1690,53 @@ HookOutcome HookEngine::fire(HookEvent ev,
             else run.failure = "failed: " + hook_words(res.error->message);
             if (run.outcome.action == HookAction::Deny && run.outcome.reason.empty()) run.outcome.reason = "Blocked by plugin " + handler.plugin;
             if (run.outcome.action == HookAction::Ask && run.outcome.reason.empty()) run.outcome.reason = "Confirmation requested by plugin " + handler.plugin;
-            const std::string hook = "Plugin '" + handler.plugin + "': Its " + hook_event_name(ev) + " handler";
-            if (add(outcome_of(std::move(run), ev, hook, "plugin " + std::to_string(number), handler.fail_closed))) return combined;
+            tell(handler.event_name, run.message);
+            const std::string hook = "Plugin '" + handler.plugin + "': Its " + handler.event_name + " handler";
+            const std::string strict = handler.fail_closed ? "It has \"failClosed\"" : "";
+            if (add(outcome_of(std::move(run), ev, hook, "plugin " + std::to_string(number), strict), handler.layer)) return combined;
         }
     }
 
     // 2. Run matching external shell JSON hooks
+    std::set<std::string> done;  // Claude Code runs the same command only once for an event
     for (const auto& spec : matching) {
-        const std::string event = hook_event_name(ev);
+        std::string input;
+        if (spec.claude_code) {
+            auto theirs = claude_code_input(spec, cur_payload, match_subject, project_dir_);
+            std::string command = spec.shell + "\n" + spec.command;
+            for (const std::string& arg : spec.args) command += "\n" + arg;
+            if (!theirs || !done.insert(command).second) continue;
+            input = std::move(*theirs);
+        } else {
+            input = add_hook_facts(cur_payload, {{"hook_event_name", spec.event_name}});
+        }
+        const std::string& event = spec.event_name;
         const std::string hook = spec.place.empty() ? "The " + event + " hook \"" + hook_words(spec.command) + "\"" : spec.place + ": This " + event + " hook";
-        HookRun run = spec.problem.empty() ? run_shell_hook(spec, cur_payload) : HookRun{.failure = spec.problem};
-        if (add(outcome_of(std::move(run), ev, hook, hook, spec.fail_closed))) return combined;
+        HookRun run = spec.problem.empty() ? run_shell_hook(spec, input) : HookRun{.failure = spec.problem};
+        std::string strict = spec.fail_closed ? spec.claude_code ? "It has \"onFailure\": \"block\"" : "It has \"failClosed\"" : "";
+        if (spec.claude_code) {
+            if (ev == HookEvent::PreToolUse && run.outcome.updated_input) {
+                auto args = claude_code_args(cur_payload, *run.outcome.updated_input);
+                if (args.ok()) {
+                    run.outcome.updated_input = std::move(*args.value);
+                } else {
+                    run.outcome.updated_input.reset();
+                    run.failure = "answered with an input for the tool that can't be used: " + args.error->message;
+                    run.unreadable = true;
+                }
+            }
+            // Here, too, the model goes on with it.
+            if (ev == HookEvent::TurnEnd && !run.outcome.extra_context.empty()) {
+                std::string& reason = run.outcome.reason;
+                reason += (reason.empty() ? "" : "\n") + std::exchange(run.outcome.extra_context, "");
+                run.outcome.action = HookAction::Deny;
+            }
+            if (ev == HookEvent::PreCompact) run.outcome.instructions = std::exchange(run.outcome.extra_context, "");
+            const bool guards = ev == HookEvent::PreToolUse && !spec.may_fail;
+            if (run.other_shell && guards && strict.empty()) strict = "It is probably for bash, which isn't on this computer";
+        }
+        tell(event, run.message);
+        if (add(outcome_of(std::move(run), ev, hook, hook, strict), spec.layer)) return combined;
     }
     return combined;
 }
@@ -1435,9 +1811,9 @@ size_t HookEngine::shell_hook_count() const {
 
 bool HookEngine::has_tool_hooks() const {
     std::lock_guard<std::mutex> lk(registered_.mu);
-    const auto for_tools = [](const auto& hook) { return hook.event == HookEvent::PreToolUse || hook.event == HookEvent::PostToolUse; };
-    return std::any_of(registered_.shell_hooks.begin(), registered_.shell_hooks.end(), for_tools) ||
-           std::any_of(registered_.handlers.begin(), registered_.handlers.end(), for_tools);
+    const auto for_tools = [](HookEvent ev) { return ev == HookEvent::PreToolUse || ev == HookEvent::PostToolUse; };
+    return std::any_of(registered_.shell_hooks.begin(), registered_.shell_hooks.end(), [&](const auto& hook) { return for_tools(hook.event); }) ||
+           std::any_of(registered_.handlers.begin(), registered_.handlers.end(), [&](const auto& handler) { return for_tools(handler.event.event); });
 }
 
 }  // namespace proteus

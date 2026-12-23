@@ -472,7 +472,7 @@ public:
                                      const std::string& args_json,
                                      const std::string& session_id = "",
                                      const std::string& parent_call_id = "",
-                                     const std::string* hook_question = nullptr,
+                                     const HookVerdict* hook_verdict = nullptr,
                                      const std::function<bool()>& should_cancel = nullptr,
                                      const std::string& folder = "");
     // These don't ask PermissionEngine and write no audit.

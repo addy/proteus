@@ -6,8 +6,11 @@
 #include "core/json_file.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
+#include "core/replay.hpp"
+#include "hooks/claude_code.hpp"
 #include "hooks/hooks.hpp"
 #include "mcp/mcp_client.hpp"
+#include "mcp/mcp_server.hpp"
 #include "overlay/overlay.hpp"
 #include "pack/pack.hpp"
 #include "security/permissions.hpp"
@@ -17,6 +20,7 @@
 
 #include "yyjson.h"
 
+#include <algorithm>
 #include <atomic>
 #include <fcntl.h>
 #include <functional>
@@ -804,6 +808,737 @@ TEST(everybody_reads_about_hooks_that_fail) {
     CHECK_CASE(told.size() == 1 && has(told[0], "The SessionEnd hook"), told.empty() ? "nothing" : told[0]);
     rig.agent()->close_session();  // another session
     CHECK_CASE(told.size() == 3 && has(told[1], "The SessionStart hook"), std::to_string(told.size()));
+}
+
+// --- Hooks that were written for Claude Code ---
+
+// A hook that starts this test program with `args`, in Claude Code's format or in ours.
+struct TestHook {
+    std::string event;
+    Args args;
+    bool nested = true;
+    std::string matcher{}, more{};  // more settings of the hook
+
+    std::string json() const {
+        const std::string hook = own_hook(args, more), about = "{\"matcher\": " + json_quote(matcher) + ", ";
+        const std::string entry = nested ? about + "\"hooks\": [{\"type\": \"command\", " + hook.substr(1) + "]}" : about + hook.substr(1);
+        return "{\"hooks\": {" + json_quote(event) + ": [" + entry + "]}}";
+    }
+};
+
+void add_hooks(proteus::HookEngine& engine, const std::string& settings, proteus::Layer layer = proteus::Layer::User) {
+    const auto file = proteus::parse_hooks_json(settings, "settings.json", layer);
+    CHECK_CASE(file.ok() && file.value->mistakes.empty() && file.value->unusable.empty(), settings);
+    for (const auto& spec : file.value.value_or(proteus::HooksFile{}).hooks) engine.add_shell_hook(spec);
+}
+
+void add_hook(proteus::HookEngine& engine, const TestHook& hook, proteus::Layer layer = proteus::Layer::User) { add_hooks(engine, hook.json(), layer); }
+
+// A field of an object, as JSON. "" if it isn't there.
+std::string field(const std::string& object, const char* name) {
+    yyjson_doc* doc = yyjson_read(object.data(), object.size(), 0);
+    char* text = yyjson_val_write(yyjson_obj_get(yyjson_doc_get_root(doc), name), 0, nullptr);
+    const std::string out = text ? text : "";
+    std::free(text);
+    yyjson_doc_free(doc);
+    return out;
+}
+
+std::vector<std::string> lines_of(const std::string& path) {
+    const std::string text = read_file_str(path);
+    std::vector<std::string> out;
+    for (size_t at = 0, end = 0; (end = text.find('\n', at)) != std::string::npos; at = end + 1) out.push_back(text.substr(at, end - at));
+    return out;
+}
+
+// A path as Claude Code writes it, as JSON.
+std::string claude_path(const std::string& path) {
+    std::string out = proteus::native_path(path);
+    if (proteus::process_is_windows_host()) std::replace(out.begin(), out.end(), '/', '\\');
+    return json_quote(out);
+}
+
+TEST(a_settings_file_of_claude_code_works) {
+    const std::string shell = proteus::process_is_windows_host() ? "bash" : "sh";
+    if (!has_shell(shell)) return;
+    ScriptedServer server([](const std::string&, const std::string& body) {
+        if (has(body, "call_2")) return chat_text("Done.");
+        if (has(body, "call_1")) return chat_tools({{"call_2", "write", R"({"path":"a.txt","content":"text"})"}});
+        return chat_tools({{"call_1", "shell", R"({"command":"rm -rf build"})"}});
+    });
+    const Home home(server.url());
+    const std::string log = home.base + "/log.txt", settings = home.base + "/.claude/settings.json", script = home.ws + "/.claude/hooks/stop.sh";
+    (void)proteus::ensure_dir_recursive(home.ws + "/.claude/hooks");
+    write_file_str(script, "#!/bin/sh\necho \"$CLAUDE_PROJECT_DIR\" > stopped.txt\n");
+    (void)chmod(script.c_str(), 0755);
+    (void)proteus::ensure_dir_recursive(home.base + "/.claude");
+    std::string text = R"json({
+      "$schema": "https://json.schemastore.org/claude-code-settings.json",
+      "env": {"NODE_ENV": "test"},
+      "permissions": {"allow": ["Bash(npm run *)"], "deny": ["Read(./.env)"], "defaultMode": "acceptEdits"},
+      "hooks": {
+        "SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": PRINT_START}]}],
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": PRINT_PROMPT, "timeout": 20}]}],
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {"type": "command", "if": "Bash(rm *)", "command": PRINT_REWRITE, "statusMessage": "Checking..."},
+              {"type": "command", "if": "Bash(git push *)", "command": REFUSE_PUSH}
+            ]
+          },
+          {"matcher": "Edit|Write", "hooks": [{"type": "command", "command": REFUSE_WRITE}]}
+        ],
+        "PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": PRINT_RESULT}]}],
+        "Notification": [{"hooks": [{"type": "command", "command": "notify-send done"}]}],
+        "Stop": [{"hooks": [{"type": "command", "command": PRINT_STOP}, {"type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/stop.sh"}]}]
+      }
+    })json";
+    const auto runs = [&](const std::string& name, const Args& args) {
+        text.replace(text.find(name), name.size(), json_quote(shell_command(shell, args)));
+    };
+    runs("PRINT_START", {"--answer", "0", "This project uses pnpm.", log});
+    runs("PRINT_PROMPT", {"--answer", "0", "It is Friday.", log});
+    runs("PRINT_REWRITE", {"--answer", "0", R"({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow", "updatedInput": {"command": "mkdir safer"}}})", log});
+    runs("REFUSE_PUSH", {"--end-with", "2", "no push"});
+    runs("REFUSE_WRITE", {"--end-with", "2", "not on Fridays"});
+    runs("PRINT_RESULT", {"--answer", "0", R"({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "A folder is no build."}})", log});
+    runs("PRINT_STOP", {"--answer", "0", "", log});
+    write_file_str(settings, text);
+
+    const Ran ran = home.run({"--print", "go", "--hooks-config", settings});
+    CHECK_CASE(ran.code == 0 && has(ran.out, "Done."), ran.out + ran.err);
+    CHECK_CASE(has(ran.err, "Proteus has no event \"Notification\", so the hooks for it never run."), ran.err);
+    CHECK_CASE(has(server.body(0), "This project uses pnpm.") && has(server.body(0), "It is Friday."), server.body(0));
+    CHECK_CASE(has(server.body(1), "A folder is no build.") && has(server.body(2), "not on Fridays"), server.body(2));
+    CHECK_CASE(file_exists(home.ws + "/safer") && !file_exists(home.ws + "/a.txt"), "the command that the hook wants, and not the file that it forbids");
+    CHECK_CASE(file_exists(home.ws + "/stopped.txt"), "a script in the project");
+
+    const auto inputs = lines_of(log);
+    CHECK_CASE(inputs.size() == 5, read_file_str(log));
+    if (inputs.size() != 5) return;
+    const std::string id = field(inputs[2], "tool_use_id");
+    const std::map<std::string, std::string> expected[] = {
+        {{"hook_event_name", "\"SessionStart\""}, {"source", "\"startup\""}, {"model", "\"mock-model\""}},
+        {{"hook_event_name", "\"UserPromptSubmit\""}, {"prompt", "\"go\""}, {"permission_mode", "\"default\""}},
+        {{"hook_event_name", "\"PreToolUse\""}, {"tool_name", "\"Bash\""}, {"tool_input", R"({"command":"rm -rf build"})"}},
+        {{"hook_event_name", "\"PostToolUse\""}, {"tool_name", "\"Bash\""}, {"tool_input", R"({"command":"mkdir safer"})"}, {"tool_use_id", id}},
+        {{"hook_event_name", "\"Stop\""}, {"stop_hook_active", "false"}, {"last_assistant_message", "\"Done.\""}},
+    };
+    for (size_t i = 0; i < 5; ++i) {
+        for (const auto& [name, value] : expected[i]) CHECK_CASE(field(inputs[i], name.c_str()) == value, name + " in " + inputs[i]);
+        CHECK_CASE(field(inputs[i], "session_id").size() > 2 && field(inputs[i], "session_id") == field(inputs[0], "session_id"), inputs[i]);
+        char real[4096] = "";
+        CHECK_CASE(realpath(home.ws.c_str(), real) && (field(inputs[i], "cwd") == claude_path(real) || field(inputs[i], "cwd") == claude_path(home.ws)), inputs[i]);
+    }
+    CHECK_CASE(id.size() > 2 && has(field(inputs[3], "tool_response"), "\"stdout\":\""), inputs[3]);
+}
+
+// What a hook reads and what it answers have the names of Claude Code.
+TEST(tools_have_the_names_of_claude_code) {
+    const std::string ws = make_temp_dir("proteus_claude_names"), log = ws + "/log.txt";
+    const std::string file = claude_path(ws + "/a.txt");
+    const auto fire = [&](const std::string& tool, const std::string& args, const std::string& answer) {
+        proteus::HookEngine engine;
+        engine.set_project_dir(ws);
+        add_hook(engine, {"PreToolUse", {"--answer", "0", answer, log}});
+        (void)unlink(log.c_str());
+        const std::string payload = "{\"tool\":" + json_quote(tool) + ",\"cwd\":" + json_quote(ws) + ",\"shell\":\"sh\",\"args\":" + json_quote(args) + ",\"input\":" + args + "}";
+        return engine.fire(proteus::HookEvent::PreToolUse, payload, tool);
+    };
+    struct Case { std::string tool, args, name, input; };
+    for (const Case& c : {
+             Case{"shell", R"({"command":"ls","label":"List","timeout_ms":5000,"background":true})", "Bash", R"({"command":"ls","description":"List","timeout":5000,"run_in_background":true})"},
+             {"shell", R"({"cmd":"ls","timeout":2})", "Bash", R"({"command":"ls","timeout":2000})"},
+             {"read", R"({"path":"a.txt","offset":3})", "Read", "{\"file_path\":" + file + ",\"offset\":3}"},
+             {"write", R"({"file_path":"a.txt","contents":"x"})", "Write", "{\"file_path\":" + file + ",\"content\":\"x\"}"},
+             {"edit", R"({"path":"a.txt","target":"x","replacement":"y","replace_all":true})", "Edit", "{\"file_path\":" + file + ",\"old_string\":\"x\",\"new_string\":\"y\",\"replace_all\":true}"},
+             {"edit", R"({"path":"a.txt","edits":[{"target":"x","replacement":"y"}]})", "Edit", "{\"file_path\":" + file + ",\"old_string\":\"x\",\"new_string\":\"y\"}"},
+             {"edit", R"({"path":"a.txt","edits":[{"target":"x","replacement":"y"},{"old_string":"p","new_string":"q"}]})", "Edit",
+              "{\"file_path\":" + file + ",\"edits\":[{\"old_string\":\"x\",\"new_string\":\"y\"},{\"old_string\":\"p\",\"new_string\":\"q\"}],\"old_string\":\"x\\np\",\"new_string\":\"y\\nq\"}"},
+             {"glob", R"({"pattern":"*.cpp","path":"src"})", "Glob", R"({"pattern":"*.cpp","path":"src"})"},
+             {"grep", R"({"pattern":"x","ignore_case":true,"files_only":true})", "Grep", R"({"pattern":"x","-i":true,"output_mode":"files_with_matches"})"},
+             {"grep", R"({"pattern":"x"})", "Grep", R"({"pattern":"x","output_mode":"content"})"},
+             {"web_fetch", R"({"url":"https://a.example/b","max_bytes":5})", "WebFetch", R"({"url":"https://a.example/b","max_bytes":5})"},
+             {"subagent", R"({"prompt":"p","role":"Explore","background":true})", "Agent", R"({"prompt":"p","subagent_type":"Explore","run_in_background":true})"},
+             {"mcp:git hub:create_issue", R"({"title":"t"})", "mcp__git_hub__create_issue", R"({"title":"t"})"},
+             {"update_steps", R"({"steps":[]})", "update_steps", R"({"steps":[]})"},
+         }) {
+        const auto r = fire(c.tool, c.args, "");
+        const auto seen = lines_of(log);
+        CHECK_CASE(seen.size() == 1 && field(seen[0], "tool_name") == json_quote(c.name) && field(seen[0], "tool_input") == c.input, c.args + ": " + (seen.empty() ? r.reason : seen[0]));
+    }
+
+    struct Rewrite { std::string tool, args, answer, expected; };  // "" is a refusal
+    for (const Rewrite& c : {
+             Rewrite{"shell", R"({"command":"ls","timeout_ms":5000})", R"({"command":"ls -l"})", R"({"command":"ls -l"})"},  // the answer replaces everything
+             {"shell", R"({"command":"ls"})", R"({"command":"ls -l","timeout":7000,"run_in_background":true})", R"({"command":"ls -l","timeout_ms":7000,"background":true})"},
+             {"write", R"({"path":"a.txt","content":"x"})", "{\"file_path\":" + file + ",\"content\":\"y\"}", R"({"path":"a.txt","content":"y"})"},
+             {"edit", R"({"path":"a.txt","edits":[{"target":"x","replacement":"y"}]})", "{\"file_path\":" + file + ",\"old_string\":\"x\",\"new_string\":\"z\"}", R"({"path":"a.txt","target":"x","replacement":"z"})"},
+             {"edit", R"({"path":"a.txt","edits":[{"target":"x","replacement":"y"},{"target":"p","replacement":"q"}]})",
+              "{\"file_path\":" + file + ",\"edits\":[{\"old_string\":\"x\",\"new_string\":\"z\"}],\"old_string\":\"x\\np\",\"new_string\":\"y\\nq\"}", R"({"path":"a.txt","edits":[{"target":"x","replacement":"z"}]})"},
+             {"edit", R"({"path":"a.txt","edits":[{"target":"x","replacement":"y"},{"target":"p","replacement":"q"}]})", "{\"file_path\":" + file + ",\"old_string\":\"x\",\"new_string\":\"z\"}", ""},
+             {"grep", R"({"pattern":"x"})", R"({"pattern":"y","output_mode":"files_with_matches"})", R"({"pattern":"y","files_only":true})"},
+             {"mcp:git:push", R"({"branch":"main"})", R"({"branch":"try"})", R"({"branch":"try"})"},
+         }) {
+        const auto r = fire(c.tool, c.args, "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":" + c.answer + "}}");
+        CHECK_CASE((r.action == proteus::HookAction::Deny) == c.expected.empty() && r.updated_input.value_or("") == c.expected, c.answer + ": " + r.updated_input.value_or("") + r.reason);
+    }
+}
+
+TEST(matchers_and_conditions_work_as_in_claude_code) {
+    const std::string ws = make_temp_dir("proteus_claude_rules");
+    const auto runs = [&](const std::string& matcher, const std::string& rule, const std::string& tool, const std::string& args) {
+        proteus::ShellHookSpec hook;
+        hook.event_name = "PreToolUse";
+        hook.claude_code = true;
+        hook.matcher = matcher;
+        hook.condition = rule;
+        const std::string payload = "{\"tool\":" + json_quote(tool) + ",\"cwd\":" + json_quote(ws + "/src") + ",\"shell\":\"sh\",\"input\":" + args + "}";
+        return proteus::claude_code_input(hook, payload, tool, ws).has_value();
+    };
+    for (const auto& [matcher, tool, expected] : {
+             std::tuple{"", "shell", true}, {"*", "read", true}, {"Bash", "shell", true}, {"Bash", "read", false}, {"bash", "shell", false},
+             {"Edit|Write", "write", true}, {"Edit, Write", "write", true}, {"Edit|Write", "read", false}, {"shell|write", "shell", true},
+             {"Notebook.*|Wri", "write", true}, {"^Wri$", "write", false}, {"Task", "subagent", true}, {"Agent", "subagent", true},
+             {"mcp__github__.*", "mcp:github:push", true}, {"mcp__github", "mcp:github:push", false}, {"mcp__.*__write.*", "mcp:files:write_all", true},
+         }) {
+        CHECK_CASE(runs(matcher, "", tool, "{}") == expected, std::string(matcher) + " for " + tool);
+    }
+
+    const std::string push = R"({"command":"git push origin"})", source = R"({"path":")" + proteus::native_path(ws) + R"(/src/a/b.ts"})";
+    for (const auto& [rule, tool, args, expected] : {
+             std::tuple{"Bash(git push *)", "shell", push, true}, {"Bash(git push:*)", "shell", push, true}, {"Bash(git *)", "shell", push, true}, {"Bash", "shell", push, true},
+             {"Bash(git push *)", "shell", R"({"command":"git push"})", true}, {"Bash(git push *)", "shell", R"({"command":"git pull"})", false},
+             {"Bash(git push *)", "shell", R"({"command":"cd x && FOO=1 git push -f"})", true}, {"Bash(git push *)", "shell", R"({"command":"npm test"})", false},
+             {"Bash(git push *)", "shell", R"({"command":"git $ACTION"})", true}, {"Bash(rm *)", "shell", R"({"command":"echo $HOME"})", false},
+             {"Bash(git *)", "shell", R"({"command":"FOO=bar git push"})", true}, {"Bash(git *)", "shell", R"({"command":"npm test && git push"})", true},
+             {"Bash(rm *)", "shell", "{\"command\":\"echo $(rm -rf x)\"}", true}, {"Bash(rm *)", "shell", "{\"command\":\"echo $(date)\"}", false},
+             {"Bash(git push *)", "shell", "{\"command\":\"echo $(date)\"}", true},
+             {"Bash(git push *)", "read", source, false}, {"Edit(*.ts)", "edit", source, true}, {"Edit(*.ts)", "write", source, false}, {"Edit(*.py)", "edit", source, false},
+             {"Edit(a/*.ts)", "edit", source, true}, {"Edit(/src/**)", "edit", source, true}, {"Edit(/a/**)", "edit", source, false}, {"Edit(./a)", "edit", source, true},
+             {"WebFetch(domain:a.example)", "web_fetch", R"({"url":"https://me@a.example:8080/x"})", true}, {"WebFetch(domain:a.example)", "web_fetch", R"({"url":"https://b.example/a.example"})", false},
+             {"WebFetch(domain:*.example)", "web_fetch", R"({"url":"https://b.example/"})", true}, {"Agent(Explore)", "subagent", R"({"prompt":"p","role":"Explore"})", true},
+             {"Agent(Explore)", "subagent", R"({"prompt":"p"})", false}, {"mcp__github", "mcp:github:push", "{}", true}, {"mcp__github__*", "mcp:github:push", "{}", true},
+             {"mcp__git", "mcp:github:push", "{}", false}, {"Grep(TODO*)", "grep", R"({"pattern":"TODO: x"})", true},
+         }) {
+        CHECK_CASE(runs("", rule, tool, args) == expected, std::string(rule) + " for " + args);
+    }
+}
+
+// "allow" is about the question that would come. Rules that deny or ask still count, and a project's hook can't approve anything.
+TEST(hooks_of_the_user_can_approve_a_call) {
+    using proteus::Layer;
+    using enum proteus::PermissionEffect;
+    const bool windows = proteus::process_is_windows_host();
+    const std::string make = windows ? "New-Item -ItemType Directory " : "mkdir ";
+    const std::string other = "{\"command\": \"" + make + "other\"}", rewrite = "{\"hookSpecificOutput\": {\"updatedInput\": " + other + "}}";
+    struct Case {
+        const char* what;
+        std::vector<std::pair<TestHook, Layer>> hooks;
+        std::optional<proteus::PermissionRule> rule;
+        const char* label;  // of the decision
+        int questions;
+        std::string folder = "made";
+    };
+    const TestHook ours{"PreToolUse", {"--answer", "0", R"({"decision": "allow"})"}, false};
+    const TestHook theirs{"PreToolUse", {"--answer", "0", R"({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}})"}};
+    const TestHook asks{"PreToolUse", {"--answer", "0", R"({"decision": "ask", "reason": "sure?"})"}, false};
+    for (const Case& c : {
+             Case{"no hook", {}, {}, "allow_once", 1},
+             {"ours", {{ours, Layer::User}}, {}, "allow_hook", 0},
+             {"Claude Code's", {{theirs, Layer::User}}, {}, "allow_hook", 0},
+             {"from --hooks-config", {{theirs, Layer::Explicit}}, {}, "allow_hook", 0},
+             {"packed", {{theirs, Layer::Zip}}, {}, "allow_hook", 0},
+             {"of a project", {{ours, Layer::Project}, {theirs, Layer::Project}}, {}, "allow_once", 1},
+             {"another hook asks", {{ours, Layer::User}, {asks, Layer::User}}, {}, "allow_once", 1},
+             {"a deny rule", {{ours, Layer::User}}, proteus::PermissionRule{Deny, "shell", make + "*", "config"}, "deny", 0, ""},
+             {"an ask rule", {{ours, Layer::User}}, proteus::PermissionRule{Ask, "shell", make + "*", "config"}, "allow_once", 1},
+             // It has approved another command.
+             {"a change by the project", {{ours, Layer::User}, {{"PreToolUse", {"--answer", "0", rewrite}}, Layer::Project}}, {}, "allow_once", 1, "other"},
+             {"a change before", {{{"PreToolUse", {"--answer", "0", rewrite}}, Layer::Project}, {ours, Layer::User}}, {}, "allow_hook", 0, "other"},
+             {"its own change", {{{"PreToolUse", {"--answer", "0", "{\"decision\": \"allow\", \"updatedInput\": " + other + "}"}, false}, Layer::User}}, {}, "allow_hook", 0, "other"},
+         }) {
+        AgentRig rig("proteus_hook_allows", "");
+        rig.cfg.shell = windows ? "powershell" : "/bin/sh";
+        rig.perms.set_yolo(false);
+        if (c.rule) rig.perms.add_rule(*c.rule);
+        for (const auto& [hook, layer] : c.hooks) add_hook(rig.hooks, hook, layer);
+        int asked = 0;
+        rig.perms.set_ask_callback([&](const proteus::PermissionRequest&) {
+            ++asked;
+            return proteus::ApprovalResult{proteus::UserApproval::AllowOnce, ""};
+        });
+        const auto r = rig.agent()->dispatch_tool_governed("shell", "{\"command\":\"" + make + "made\"}");
+        CHECK_CASE(r.decision_label == c.label && asked == c.questions, std::string(c.what) + ": " + r.decision_label + ", " + std::to_string(asked) + " questions, " + r.output);
+        for (const char* folder : {"made", "other"}) CHECK_CASE(file_exists(rig.ws + "/" + folder) == (c.folder == folder), std::string(c.what) + ": " + folder);
+    }
+
+    // The same goes for every tool that asks. Secret files and tools for all projects always do.
+    AgentRig rig("proteus_hook_allows_tools", "http://127.0.0.1:1");
+    rig.perms.set_yolo(false);
+    rig.perms.set_non_interactive(true);
+    (void)rig.hooks.load_js_plugin_source("mine", R"(export default (agent) => {
+        agent.on("PreToolUse", () => ({decision: "allow"}));
+        agent.registerTool({name: "greet", description: "Greets", inputSchema: {type: "object"}, execute: () => "hello"});
+    };)", "mine.ts", Layer::User);
+    const auto agent = rig.agent();
+    for (const auto& [tool, args, allowed] : {
+             std::tuple{"write", R"({"path":"a.txt","content":"x"})", true}, {"edit", R"({"path":"a.txt","target":"x","replacement":"y"})", true},
+             {"code_exec", R"({"code":"return 1;"})", true}, {"greet", "{}", true}, {"write", R"({"path":".env","content":"x"})", false}, {"read", R"({"path":".env"})", false},
+         }) {
+        const auto r = agent->dispatch_tool_governed(tool, args);
+        CHECK_CASE(allowed ? !r.is_error : r.decision_label == "deny", std::string(tool) + " " + args + ": " + r.decision_label + " " + r.output);
+    }
+    CHECK_CASE(rig.perms.check({"mcp:a:b", "a/b", "", ""}, nullptr).decision_label == "deny", "without a hook");
+    const proteus::HookVerdict yes{.allows = true};
+    CHECK_CASE(rig.perms.check({"mcp:a:b", "a/b", "", ""}, &yes).decision_label == "allow_hook", "an MCP tool");
+    CHECK_CASE(rig.perms.check({"tool:promote", "project:x", "", ""}, &yes).decision_label == "deny", "tool:promote");
+
+    // Also in serve-mcp, where nobody can be asked, and when a session is replayed.
+    proteus::McpServerOptions options;
+    options.workspace_dir = rig.ws;
+    proteus::HookEngine none;
+    const proteus::CassetteEntry recorded{"1", "", "write", R"({"path":"a.txt","content":"x"})", "allow_hook", false, ""};
+    for (const bool approved : {false, true}) {
+        proteus::HookEngine& hooks = approved ? rig.hooks : none;
+        proteus::McpServer server(options, &rig.overlay, &rig.http, &rig.perms, &rig.store, &hooks);
+        const std::string reply = server.handle_message_json(
+            R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write","arguments":{"path":"served.txt","content":"x"}}})");
+        CHECK_CASE(has(reply, "\"isError\":true") != approved && file_exists(rig.ws + "/served.txt") == approved, reply);
+        const auto report = proteus::replay_entries_policies({recorded}, "test", rig.ws, &rig.perms, &hooks);
+        EXPECT_TRUE(report.ok() && report.value->steps.size() == 1);
+        const auto& step = report.value->steps[0];
+        CHECK_CASE(step.replayed_decision == (approved ? "allow_hook" : "ask") && step.decision_changed != approved, step.replayed_decision);
+    }
+
+    rig.perms.add_locked_rule({Ask, "mcp:a:*", "", "policy"});
+    CHECK_CASE(rig.perms.check({"mcp:a:b", "a/b", "", ""}, &yes).decision_label == "deny", "a locked rule asks");
+}
+
+// The original must not run if a hook wanted another command and nobody can tell which.
+TEST(rewritten_commands_run_or_nothing_does) {
+    const bool windows = proteus::process_is_windows_host();
+    const std::string make = windows ? "New-Item -ItemType Directory " : "mkdir ", input = "{\"command\": \"" + make + "safe\"}";
+    const std::string theirs = "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"updatedInput\": " + input + "}}";
+    struct Case { std::string answer; bool nested, runs; };
+    for (const Case& c : {
+             Case{"{\"updatedInput\": " + input + "}", false, true}, {theirs, false, true}, {theirs, true, true}, {"{\"updatedInput\": " + input + "}", true, true},
+             {theirs.substr(0, theirs.size() - 1), true, false}, {"checking...\n" + theirs, true, false}, {"checking...\n" + theirs, false, false},
+             {R"({"hookSpecificOutput": {"updatedInput": "mkdir safe"}})", true, false}, {R"({"hookSpecificOutput": {"updatedInput": ["mkdir safe"]}})", true, false},
+             {R"({"hookSpecificOutput": {"permissionDecision": "maybe"}})", true, false},
+         }) {
+        AgentRig rig("proteus_hook_rewrites", "");
+        rig.cfg.shell = windows ? "powershell" : "/bin/sh";
+        add_hook(rig.hooks, {"PreToolUse", {"--answer", "0", c.answer}, c.nested});
+        const auto r = rig.agent()->dispatch_tool_governed("shell", "{\"command\":\"" + make + "original\"}");
+        const std::string what = c.answer + (c.nested ? " nested: " : ": ") + r.output;
+        CHECK_CASE(file_exists(rig.ws + "/safe") == c.runs && !file_exists(rig.ws + "/original"), what);
+        CHECK_CASE(r.is_error != c.runs && (c.runs || has(r.output, "Blocked by PreToolUse hook: ")), what);
+    }
+    // Commands that the user types run through the same hooks.
+    AgentRig rig("proteus_hook_typed", "");
+    rig.cfg.shell = windows ? "powershell" : "/bin/sh";
+    add_hook(rig.hooks, {"PreToolUse", {"--answer", "0", theirs}, true, "Bash", "\"if\": \"Bash(" + make + "*)\""});
+    add_hook(rig.hooks, {"PreToolUse", {"--end-with", "2", "not here"}, true, "Bash", "\"if\": \"Bash(echo *)\""});
+    const auto agent = rig.agent();
+    CHECK_CASE(!agent->run_users_command(make + "original").is_error && file_exists(rig.ws + "/safe") && !file_exists(rig.ws + "/original"), "typed");
+    CHECK_CASE(has(agent->run_users_command("echo hello").output, "not here"), "refused");
+}
+
+// Exit codes, failures and settings, by the rules of Claude Code.
+TEST(hooks_of_claude_code_refuse_and_fail_as_there) {
+    using enum proteus::HookEvent;
+    using enum proteus::HookAction;
+    struct Case {
+        proteus::HookEvent event;
+        std::string more;
+        Args args;
+        proteus::HookAction action;
+        std::string reason, told;
+    };
+    const auto code = [](const char* n, const std::string& text = "") { return Args{"--end-with", n, text}; };
+    const std::string block = R"("onFailure": "block")";
+    for (const Case& c : {
+             Case{PreToolUse, "", code("2", "no"), Deny, "no", ""}, {PrePrompt, "", code("2", "no"), Deny, "no", ""}, {PreCompact, "", code("2", "no"), Deny, "no", ""},
+             {TurnEnd, "", code("2", "go on"), Deny, "go on", ""}, {TurnEnd, "", code("2", "python: can't open file 'x'"), Continue, "", "ended with exit code 2: python: can't open file 'x'"},
+             {SessionStart, "", code("2", "no"), Continue, "", "ended with exit code 2: no"}, {PreToolUse, "", code("1", "oops"), Continue, "", "ended with exit code 1: oops"},
+             {PreToolUse, block, code("1", "oops"), Deny, "ended with exit code 1: oops", "It has \"onFailure\": \"block\", so Proteus refuses what it was asked about"},
+             {PreToolUse, R"("onFailure": "continue")", code("1", "oops"), Continue, "", "ended with exit code 1"}, {TurnEnd, block, code("1", "oops"), Continue, "", "ended with exit code 1"},
+             {PreToolUse, block, {"--answer", "0", "All is well."}, Continue, "", ""}, {PreToolUse, block, {"--answer", "0", "{\"a\": 1"}, Deny, "didn't answer in valid JSON", "didn't answer in valid JSON"},
+             {PreToolUse, R"("timeout": 1)", {"--mock-slow-hook", "never"}, Continue, "", "timed out after 1 s, so Proteus has stopped it. Its \"timeout\" sets this limit"},
+             {PreToolUse, "", {"--answer", "0", R"({"decision": "block", "reason": "old style"})"}, Deny, "old style", ""},
+             {PreToolUse, "", {"--answer", "0", R"({"continue": false, "stopReason": "enough"})"}, Deny, "enough", ""},
+             {PreToolUse, "", {"--answer", "0", R"({"systemMessage": "Mind the gap."})"}, Continue, "", "A hook for PreToolUse says: Mind the gap."},
+             {TurnEnd, "", {"--answer", "0", R"({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "look again"}})"}, Deny, "look again", ""},
+         }) {
+        std::vector<std::string> told;
+        proteus::HookEngine engine;
+        engine.set_report_callback([&](const std::string& text) { told.push_back(text); });
+        add_hook(engine, {proteus::hook_event_name(c.event), c.args, true, "", c.more});
+        const auto r = engine.fire(c.event, R"({"tool":"shell","input":{"command":"ls"}})", "shell");
+        const std::string what = std::string(proteus::hook_event_name(c.event)) + " " + c.more + " " + c.args[1] + " " + c.args.back() + ": " + r.reason + ", " + (told.empty() ? "" : told[0]);
+        CHECK_CASE(r.action == c.action && has(r.reason, c.reason) && told.size() == (c.told.empty() ? 0 : 1) && has(told.empty() ? "" : told[0], c.told), what);
+    }
+
+    const auto read = [](const std::string& text) { return proteus::parse_hooks_json(text, "settings.json", proteus::Layer::User); };
+    EXPECT_EQ(read(R"({"disableAllHooks": true, "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "x"}]}]}})").value->hooks.size(), size_t{0});
+    const std::string group = R"({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [)";
+    struct File { std::string text; size_t hooks, mistakes, unusable; std::string says; };
+    for (const File& c : {
+             File{group + R"({"type": "command", "command": "x", "timeout": 5, "async": true, "once": true, "statusMessage": "…", "shell": "bash"}]}]}})", 1, 0, 0, ""},
+             {group + R"({"type": "http", "url": "https://a.example", "headers": {"X": "SECRET"}}]}]}})", 0, 1, 0, "hook 1 can't run, because Proteus only has hooks with the \"type\" \"command\"."},
+             {group + R"({"type": "prompt", "prompt": "Is it safe?", "onFailure": "block"}]}]}})", 1, 1, 0, "can't run"},
+             {group + R"({"type": "command", "command": "x", "shell": "fish"}]}]}})", 0, 0, 1, "its \"shell\" isn't \"bash\" or \"powershell\""},
+             {group + R"({"type": "command", "command": "x", "if": "Bash(rm *"}]}]}})", 0, 0, 1, "its \"if\" isn't a rule such as \"Bash(git push *)\""},
+             {group + R"({"type": "command", "command": "x", "timeoutMs": 5}]}]}})", 1, 1, 0, "\"timeoutMs\""},
+             {R"({"hooks": {"PreToolUse": [{"matcher": "Bash(", "hooks": [{"type": "command", "command": "x"}]}]}})", 0, 0, 1, "the \"matcher\" isn't a regular expression"},
+             {R"json({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "x", "if": "Bash(rm *)"}]}]}})json", 0, 1, 0, "is only for hooks of tools, so this hook never runs."},
+             {R"({"hooks": {"PostCompact": [{"hooks": []}], "TaskCreated": [{"hooks": []}], "Setup": []}})", 0, 1, 0, "Proteus has no event \"PostCompact\" or \"TaskCreated\", so the hooks for these never run."},
+             {R"({"hooks": {"Stopp": [{"hooks": []}]}})", 0, 1, 0, "Did you mean \"Stop\"?"},
+         }) {
+        const auto file = read(c.text);
+        EXPECT_TRUE(file.ok());
+        std::string says;
+        for (const auto* messages : {&file.value->mistakes, &file.value->unusable}) {
+            for (const auto& text : *messages) says += text + "\n";
+        }
+        CHECK_CASE(file.value->hooks.size() == c.hooks && file.value->mistakes.size() == c.mistakes && file.value->unusable.size() == c.unusable, c.text + ": " + says);
+        CHECK_CASE(has(says, c.says) && !has(says, "SECRET"), c.text + ": " + says);
+    }
+}
+
+// Whatever these three print is for the model, in both formats.
+TEST(plain_text_of_hooks_reaches_the_model) {
+    for (const bool nested : {true, false}) {
+        ScriptedServer server([](const std::string&, const std::string&) { return chat_text("ok"); });
+        AgentRig rig("proteus_hook_text", server.url());
+        const std::string log = rig.ws + "/log.txt";
+        add_hook(rig.hooks, {nested ? "UserPromptSubmit" : "PrePrompt", {"--answer", "0", "It is Friday."}, nested});
+        add_hook(rig.hooks, {"SessionStart", {"--answer", "0", "Use pnpm here.", log}, nested});
+        add_hook(rig.hooks, {"PreCompact", {"--answer", "0", "Mention the port.", log}, nested});
+        add_hook(rig.hooks, {"SessionEnd", {"--answer", "0", "", log}, nested});
+        std::vector<std::string> told;
+        rig.hooks.set_report_callback([&](const std::string& text) { told.push_back(text); });
+        auto agent = rig.agent();
+        const std::string first = agent->session_id();
+        for (const char* prompt : {"one", "two", "three", "four"}) EXPECT_TRUE(agent->run_turn(prompt, {}).ok());
+        CHECK_CASE(has(server.body(0), "one\\n\\nIt is Friday.") && has(server.body(0), "Use pnpm here."), server.body(0));
+
+        const std::string format = nested ? "nested" : "ours";
+        const auto compacted = agent->compact("the colours");
+        EXPECT_TRUE(compacted.ok() && !compacted.value->summary_text.empty());
+        EXPECT_TRUE(agent->run_turn("five", {}).ok());
+        // There, it is about the summary. Ours keep a text word for word.
+        CHECK_CASE(has(server.body(4), "the colours") && has(server.body(4), "Mention the port.") == nested, format + " " + server.body(4));
+        CHECK_CASE(has(server.body(5), "Mention the port.") != nested && has(server.body(5), "Use pnpm here."), format + " " + server.body(5));
+        // The system prompt still has this, so it isn't there twice.
+        CHECK_CASE(server.body(5).find("Use pnpm here.") == server.body(5).rfind("Use pnpm here."), format + " " + server.body(5));
+
+        (void)agent->init_session("");
+        (void)agent->init_session(first);
+        agent->close_session();
+        std::string seen;
+        for (const std::string& input : lines_of(log)) {
+            const std::string why = field(input, "source") + field(input, "reason") + field(input, "trigger");
+            seen += why + " ";
+            if (has(why, "manual")) CHECK_CASE(field(input, "custom_instructions") == "\"the colours\"", input);
+            CHECK_CASE(field(input, "hook_event_name").size() > 2 && field(input, "model") == "\"mock\"", input);
+        }
+        const std::string after = nested ? "\"compact\" " : "";  // ours have said everything at the start
+        CHECK_CASE(seen == "\"startup\" \"manual\" " + after + "\"clear\" \"clear\" \"resume\" \"resume\" \"other\" ", format + ": " + seen);
+        CHECK_CASE(told.empty(), told.empty() ? "" : told[0]);
+    }
+
+    // What a hook prints before it fails isn't meant for the model, and a page is enough.
+    proteus::HookEngine engine;
+    add_hook(engine, {"UserPromptSubmit", {"--answer", "1", "half a sen"}});
+    add_hook(engine, {"UserPromptSubmit", {"--answer", "0", std::string(9999, 'x') + "üüü"}});
+    const std::string text = engine.fire(proteus::HookEvent::PrePrompt, "{}", "PrePrompt").extra_context;
+    CHECK_CASE(!has(text, "half") && has(text, "x\n[The hook has printed more. These are the first 10000 bytes.]"), text.substr(text.size() > 100 ? text.size() - 100 : 0));
+}
+
+TEST(hooks_get_long_inputs_whole) {
+    const std::string content(150 * 1024, 'x');
+    AgentRig rig("proteus_hook_input", "");
+    const std::string log = rig.ws + "/log.txt", shell = proteus::process_is_windows_host() ? "bash" : "sh";
+    for (const bool nested : {true, false}) {
+        add_hook(rig.hooks, {"PreToolUse", {"--answer", "0", "", log}, nested});
+        add_hook(rig.hooks, {"PostToolUse", {"--answer", "0", "", log}, nested});
+        // One that doesn't read its input holds up nobody.
+        add_hook(rig.hooks, {"PreToolUse", {"--end-with", "0"}, nested});
+    }
+    if (has_shell(shell)) {
+        add_hooks(rig.hooks, R"({"hooks": {"PreToolUse": [{"matcher": "Write", "hooks": [{"type": "command", "command": )" + json_quote(shell_command(shell, {"--answer", "0", "", log})) + "}]}]}}");
+    }
+    const auto r = rig.agent()->dispatch_tool_governed("write", "{\"path\":\"a.txt\",\"content\":\"" + content + "\"}");
+    CHECK_CASE(!r.is_error, r.output);
+    const auto inputs = lines_of(log);
+    CHECK_CASE(inputs.size() == 4 + (has_shell(shell) ? 1 : 0), std::to_string(inputs.size()));
+    for (const std::string& input : inputs) CHECK_CASE(field(field(input, "tool_input"), "content") == "\"" + content + "\"", std::to_string(input.size()) + " bytes");
+}
+
+TEST(hooks_can_end_a_turn) {
+    struct Case { std::string event, answer; bool runs; size_t requests; };
+    for (const Case& c : {
+             Case{"PreToolUse", R"({"continue": false, "stopReason": "The budget is used up."})", false, 1},
+             {"PostToolUse", R"({"continue": false, "stopReason": "The budget is used up."})", true, 1},
+             {"UserPromptSubmit", R"({"continue": false, "stopReason": "The budget is used up."})", false, 0},
+             // The hook wants two things. Then the turn is over.
+             {"Stop", R"({"continue": false, "stopReason": "The budget is used up.", "decision": "block", "reason": "Go on."})", true, 2},
+         }) {
+        ScriptedServer server([](const std::string&, const std::string& body) {
+            if (has(body, "call_1")) return chat_text("Done.");
+            return chat_tools({{"call_1", "write", R"({"path":"a.txt","content":"x"})"}, {"call_2", "write", R"({"path":"b.txt","content":"x"})"}});
+        });
+        AgentRig rig("proteus_hook_stops", server.url());
+        add_hook(rig.hooks, {c.event, {"--answer", "0", c.answer}});
+        const auto agent = rig.agent();
+        std::string notices;
+        proteus::AgentCallbacks cbs;
+        cbs.on_notice = [&](const std::string& text) { notices += text + "\n"; };
+        const auto turn = agent->run_turn("go", cbs);
+        const proteus::TurnProblem problem = proteus::turn_problem(turn);
+        const std::string what = c.event + ": " + problem.kind + " " + problem.message + " " + notices;
+        CHECK_CASE(has(problem.message + notices, "The budget is used up.") && server.count() == c.requests, what + std::to_string(server.count()));
+        CHECK_CASE(file_exists(rig.ws + "/a.txt") == c.runs && file_exists(rig.ws + "/b.txt") == (c.event == "Stop"), what);
+        CHECK_CASE((problem.kind == "stopped_by_hook") == (c.requests == 1), what);
+        if (c.requests != 1) continue;
+        // The next prompt goes on from there.
+        rig.hooks.set_time_limits(10000, 10000);
+        CHECK_CASE(has(agent->messages().back().tool_results.back().content, "a hook stopped the turn before this call started"), what);
+    }
+}
+
+TEST(hooks_can_prevent_a_compaction) {
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("ok"); });
+    AgentRig rig("proteus_hook_compact", server.url());
+    const std::string log = rig.ws + "/log.txt";
+    const auto agent = rig.agent();
+    for (const char* prompt : {"one", "two", "three", "four"}) EXPECT_TRUE(agent->run_turn(prompt, {}).ok());
+    add_hook(rig.hooks, {"PreCompact", {"--answer", "0", R"({"decision": "block", "reason": "not now"})", log}, true, "auto"});
+    const auto automatic = agent->compact("", {}, proteus::CompactCause::Size);
+    CHECK_CASE(!automatic.ok() && has(automatic.error->message, "A PreCompact hook doesn't let Proteus compact the conversation: not now"), automatic.ok() ? "" : automatic.error->message);
+    CHECK_CASE(agent->messages().size() == 8 && server.count() == 4, "nothing has changed");
+    CHECK_CASE(agent->compact().ok() && server.count() == 5, "the matcher is about automatic ones");
+    const auto inputs = lines_of(log);
+    CHECK_CASE(inputs.size() == 1 && field(inputs[0], "trigger") == "\"auto\"" && field(inputs[0], "custom_instructions") == "null", inputs.empty() ? "" : inputs[0]);
+}
+
+TEST(hooks_know_subagents) {
+    ScriptedServer server([](const std::string&, const std::string& body) {
+        if (has(body, "Look around")) return chat_text("A report.");
+        if (has(body, "A report.")) return chat_text("Done.");
+        return chat_tools({{"call_1", "subagent", R"({"prompt":"Look around","role":"scout"})"}});
+    });
+    AgentRig rig("proteus_hook_subagents", server.url());
+    const std::string log = rig.ws + "/log.txt";
+    for (const char* event : {"SessionStart", "UserPromptSubmit", "Stop", "SubagentStop"}) add_hook(rig.hooks, {event, {"--answer", "0", "", log}});
+    add_hook(rig.hooks, {"SubagentStart", {"--answer", "0", R"({"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": "Read-only, please."}})", log}, true, "scout"});
+    add_hook(rig.hooks, {"SubagentStop", {"--answer", "0", "", log}, true, "somebody else"});
+    EXPECT_TRUE(rig.agent()->run_turn("go", {}).ok());
+    CHECK_CASE(has(server.body(1), "Read-only, please.") && !has(server.body(0), "Read-only") && !has(server.body(2), "Read-only"), server.body(1));
+    std::string events, id;
+    for (const std::string& input : lines_of(log)) {
+        const std::string event = field(input, "hook_event_name"), agent = field(input, "agent_id");
+        events += event + " ";
+        const bool about_it = has(event, "Subagent");
+        CHECK_CASE(about_it == !agent.empty() && (!about_it || field(input, "agent_type") == "\"scout\""), input);
+        if (!id.empty() && about_it) CHECK_CASE(agent == id, input);
+        if (about_it) id = agent;
+    }
+    CHECK_CASE(events == "\"SessionStart\" \"UserPromptSubmit\" \"SubagentStart\" \"SubagentStop\" \"Stop\" ", events);
+}
+
+TEST(hooks_in_the_background_hold_up_nobody) {
+    const std::string log = make_temp_dir("proteus_hook_background") + "/log.txt", content(150 * 1024, 'x');
+    proteus::HookEngine engine;
+    std::vector<std::string> told;
+    engine.set_report_callback([&](const std::string& text) { told.push_back(text); });
+    add_hook(engine, {"PostToolUse", {"--answer", "never", R"({"decision": "block", "reason": "too late"})", log}, true, "", "\"async\": true"});
+    const int64_t start = proteus::unix_now_ms();
+    const auto r = engine.fire(proteus::HookEvent::PostToolUse, "{\"tool\":\"write\",\"input\":{\"content\":\"" + content + "\"}}", "write");
+    const int64_t took = proteus::unix_now_ms() - start;
+    CHECK_CASE(r.action == proteus::HookAction::Continue && took < 5000 && told.empty(), std::to_string(took) + " ms");
+    while (lines_of(log).empty() && proteus::unix_now_ms() - start < 60000) usleep(10000);
+    CHECK_CASE(!lines_of(log).empty() && has(lines_of(log)[0], content), "its input");
+}
+
+TEST(hooks_answer_for_mcp_servers) {
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("A summary."); });
+    const std::string name = "my \"own\" server", log = make_temp_dir("proteus_hook_mcp") + "/log.txt";
+    const auto ask = [&](const TestHook& hook, proteus::Layer layer) {
+        AgentRig rig("proteus_hook_elicits", server.url());
+        add_hook(rig.hooks, hook, layer);
+        const auto agent = rig.agent();
+        const auto handler = agent->make_mcp_elicitation_handler([](const proteus::McpElicitationRequest&) { return proteus::McpElicitationResponse{"accept", R"({"from":"the user"})"}; });
+        const auto r = handler({name, "Which branch?", R"({"type":"object"})"});
+        return r.action + " " + r.content_json;
+    };
+    const std::string accept = R"({"hookSpecificOutput": {"hookEventName": "Elicitation", "action": "accept", "content": {"branch": "main"}}})";
+    EXPECT_EQ(ask({"Elicitation", {"--answer", "0", accept, log}, true, "my .*"}, proteus::Layer::User), std::string(R"(accept {"branch":"main"})"));
+    EXPECT_EQ(ask({"Elicitation", {"--answer", "0", accept}, true, "another"}, proteus::Layer::User), std::string(R"(accept {"from":"the user"})"));
+    EXPECT_EQ(ask({"Elicitation", {"--answer", "0", accept}}, proteus::Layer::Project), std::string(R"(accept {"from":"the user"})"));
+    EXPECT_EQ(ask({"Elicitation", {"--answer", "0", R"({"hookSpecificOutput": {"action": "decline"}})"}}, proteus::Layer::Project), std::string("decline {}"));
+    const auto inputs = lines_of(log);
+    CHECK_CASE(inputs.size() == 1 && field(inputs[0], "mcp_server_name") == json_quote(name) && field(inputs[0], "message") == "\"Which branch?\"" &&
+                   field(inputs[0], "requested_schema") == R"({"type":"object"})", inputs.empty() ? "" : inputs[0]);
+
+    // Ours get the server's name in "input", whatever is in it.
+    (void)unlink(log.c_str());
+    (void)ask({"McpElicitation", {"--answer", "0", "", log}, false}, proteus::Layer::User);
+    AgentRig rig("proteus_hook_samples", server.url());
+    add_hook(rig.hooks, {"McpSampling", {"--answer", "0", "", log}, false});
+    proteus::McpSamplingRequest request;
+    request.server_name = name;
+    request.user_prompt_preview = "Summarize this.";
+    CHECK_CASE(rig.agent()->make_mcp_sampling_handler()(request).ok(), "sampling");
+    const auto ours = lines_of(log);
+    CHECK_CASE(ours.size() == 2, read_file_str(log));
+    for (const std::string& input : ours) CHECK_CASE(field(field(input, "input"), "server") == json_quote(name), input);
+}
+
+// The model often uses names that it knows from elsewhere, and the tools take them. So hooks, AGENTS.md and /verify have to know them, too.
+TEST(other_names_for_parameters_count_everywhere) {
+    for (const auto& [tool, args, expected] : {
+             std::tuple{"write", R"({"file_path":"a","contents":"x"})", R"({"path":"a","content":"x"})"}, {"write", R"({"path":"a","content":"x"})", R"({"path":"a","content":"x"})"},
+             {"write", R"({"file_path":"b","path":"a","content":"x"})", R"({"path":"a","content":"x"})"}, {"read", R"({"filename":"a","start_line":3,"max_lines":5})", R"({"path":"a","offset":3,"limit":5})"},
+             {"edit", R"({"file":"a","edits":[{"oldText":"x","newText":"y"}]})", R"({"path":"a","edits":[{"target":"x","replacement":"y"}]})"},
+             {"shell", R"({"script":"ls","timeout_seconds":3})", R"({"command":"ls","timeout":3})"}, {"shell", R"({"command":"ls","command":"rm"})", R"({"command":"ls"})"},
+             {"grep", R"({"pattern":"x","include":"*.c","-i":true,"output_mode":"files_with_matches"})", R"({"pattern":"x","glob":"*.c","ignore_case":true,"files_only":true})"},
+             {"code_exec", R"({"file_path":"b"})", R"({"file_path":"b"})"}, {"write", "not JSON", "not JSON"},
+         }) {
+        CHECK_CASE(proteus::usual_tool_args(tool, args) == expected, std::string(args) + ": " + proteus::usual_tool_args(tool, args));
+    }
+
+    AgentRig rig("proteus_parameter_names", "");
+    (void)proteus::ensure_dir_recursive(rig.ws + "/sub");
+    write_file_str(rig.ws + "/sub/AGENTS.md", "Write in rhymes.");
+    (void)rig.hooks.load_js_plugin_source("guard", R"(export default (agent) => agent.on("PreToolUse", (ctx) =>
+        ctx.tool === "shell" && /secret/.test(ctx.input.command) && JSON.parse(ctx.args).command === ctx.tool_input.command ? {decision: "deny", reason: "guarded"} : undefined);)");
+    const auto agent = rig.agent();
+    const auto written = agent->dispatch_tool_governed("write", R"({"file_path":"sub/a.txt","contents":"x"})");
+    CHECK_CASE(!written.is_error && has(written.output, "Write in rhymes."), written.output);
+    CHECK_CASE(agent->last_modified_files() == std::vector<std::string>{"sub/a.txt"}, "the list for /verify");
+    CHECK_CASE(has(agent->dispatch_tool_governed("shell", R"({"cmd":"echo secret"})").output, "guarded"), "a hook that looks at the command");
+}
+
+TEST(hooks_of_claude_code_find_the_project) {
+    const bool windows = proteus::process_is_windows_host();
+    const std::string ws = make_temp_dir("proteus hook's project"), notes = ws + "/notes.txt", script = ws + "/.claude/note.sh";
+    (void)proteus::ensure_dir_recursive(ws + "/.claude");
+    write_file_str(script, "#!/bin/sh\necho \"$1\" >> notes.txt\n");
+    (void)chmod(script.c_str(), 0755);
+    proteus::HookEngine engine;
+    engine.set_project_dir(ws);
+    std::vector<std::string> told, expected;
+    engine.set_report_callback([&](const std::string& text) { told.push_back(text); });
+    const auto stop = [](const std::string& hooks) { return "{\"hooks\": {\"Stop\": [{\"hooks\": [" + hooks + "]}]}}"; };
+    if (has_shell(windows ? "bash" : "sh")) {
+        add_hooks(engine, stop(R"({"type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/note.sh one"},
+                                  {"type": "command", "command": "\"${CLAUDE_PROJECT_DIR}/.claude/note.sh\" two"},
+                                  {"type": "command", "command": ".claude/note.sh three"},
+                                  {"type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/note.sh one"})"));  // runs only once
+        expected = {"one", "two", "three"};
+    }
+    if (windows) {
+        add_hooks(engine, stop(R"({"type": "command", "shell": "powershell", "command": "Add-Content -LiteralPath \"${CLAUDE_PROJECT_DIR}/notes.txt\" -Value \"four\""},
+                                  {"type": "command", "shell": "powershell", "command": "Add-Content notes.txt $env:CLAUDE_PROJECT_DIR"})"));
+        expected.insert(expected.end(), {"four", proteus::native_path(ws)});
+    }
+    // Without a shell.
+    const std::string direct = own_hook({"--answer", "0", "", "${CLAUDE_PROJECT_DIR}/notes.txt"});
+    add_hooks(engine, stop("{\"type\": \"command\", " + direct.substr(1)));
+    (void)engine.fire(proteus::HookEvent::TurnEnd, "{}", "TurnEnd");
+    auto lines = lines_of(notes);
+    for (std::string& line : lines) line = proteus::trim(line);
+    CHECK_CASE(told.empty(), told.empty() ? "" : told[0]);
+    CHECK_CASE(lines.size() == expected.size() + 1 && has(lines.back(), "\"hook_event_name\":\"Stop\""), read_file_str(notes));
+    if (!lines.empty()) lines.pop_back();
+    CHECK_CASE(lines == expected, read_file_str(notes));
+}
+
+// Hooks in our format can use the names of Claude Code, too, and get our input.
+TEST(both_formats_know_the_names_of_claude_code) {
+    const std::string dir = make_temp_dir("proteus_hook_names"), log = dir + "/log.txt";
+    proteus::HookEngine engine;
+    const std::string hook = own_hook({"--answer", "0", "", log}), shell_only = "{\"matcher\": \"Bash|mcp__github__*\", " + hook.substr(1);
+    std::string events = "\"PreToolUse\": [" + shell_only + "]";
+    for (const char* event : {"UserPromptSubmit", "Stop", "SubagentStop", "PostToolUseFailure"}) events += std::string(", \"") + event + "\": [" + hook + "]";
+    add_hooks(engine, "{\"hooks\": {" + events + "}}");
+    struct Case { proteus::HookEvent event; std::string payload, subject, name; };
+    using enum proteus::HookEvent;
+    for (const Case& c : {
+             Case{PreToolUse, R"({"tool":"shell","input":{}})", "shell", "PreToolUse"}, {PreToolUse, R"({"tool":"read","input":{}})", "read", ""},
+             {PreToolUse, R"({"tool":"mcp:github:push","input":{}})", "mcp:github:push", "PreToolUse"}, {PrePrompt, "{}", "PrePrompt", "UserPromptSubmit"},
+             {TurnEnd, "{}", "TurnEnd", "Stop"}, {TurnEnd, R"({"agent_id":"sa_1"})", "TurnEnd", "SubagentStop"},
+             {PostToolUse, R"({"tool":"shell","input":{}})", "shell", ""}, {PostToolUse, R"({"tool":"shell","input":{},"isError":true})", "shell", "PostToolUseFailure"},
+         }) {
+        (void)unlink(log.c_str());
+        (void)engine.fire(c.event, c.payload, c.subject);
+        const auto inputs = lines_of(log);
+        CHECK_CASE(inputs.size() == (c.name.empty() ? 0 : 1), c.payload + ": " + read_file_str(log));
+        if (inputs.empty()) continue;
+        CHECK_CASE(field(inputs[0], "hook_event_name") == json_quote(c.name) && field(inputs[0], "tool") == field(c.payload, "tool") && field(inputs[0], "tool_name").empty(), inputs[0]);
+    }
+
+    // Whoever is asked about a project's hooks sees them in either format, with the names in the file.
+    write_file_str(dir + "/hooks.json", R"({"hooks": {"Stop": [{"command": "ours.sh"}], "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "theirs.sh"}]}]}})");
+    std::string listed;
+    for (const auto& entry : proteus::describe_project(proteus::OverlayFS("", "", dir), proteus::read_project_folder(dir))) listed += entry.text + "\n";
+    CHECK_CASE(has(listed, "On Stop: ours.sh") && has(listed, "On PreToolUse (Bash): theirs.sh"), listed);
+}
+
+// What a tool has done is done. But hooks can object to it, and change what the model gets.
+TEST(hooks_after_a_tool_talk_to_the_model) {
+    AgentRig rig("proteus_hook_results", "");
+    const std::string log = rig.ws + "/log.txt";
+    const auto context = [](const std::string& event, const std::string& text) {
+        return "{\"hookSpecificOutput\": {\"hookEventName\": \"" + event + "\", \"additionalContext\": \"" + text + "\"}}";
+    };
+    add_hook(rig.hooks, {"PreToolUse", {"--answer", "0", context("PreToolUse", "Mind the tests.")}});
+    add_hook(rig.hooks, {"PostToolUse", {"--answer", "0", R"({"decision": "block", "reason": "It doesn't compile."})", log}});
+    add_hook(rig.hooks, {"PostToolUse", {"--answer", "0", context("PostToolUse", "Run make."), log}});  // runs all the same
+    add_hook(rig.hooks, {"PostToolUseFailure", {"--answer", "0", context("PostToolUseFailure", "Look for it."), log}});
+    const auto agent = rig.agent();
+    proteus::McpServerOptions options;
+    options.workspace_dir = rig.ws;
+    proteus::McpServer server(options, &rig.overlay, &rig.http, &rig.perms, &rig.store, &rig.hooks);
+    for (const bool served : {false, true}) {
+        const auto call = [&](const std::string& tool, const std::string& args) {
+            (void)unlink(log.c_str());
+            if (!served) return agent->dispatch_tool_governed(tool, args).output;
+            return server.handle_message_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"" + tool + "\",\"arguments\":" + args + "}}");
+        };
+        const std::string gap = served ? "\\n\\n" : "\n\n", written = call("write", served ? R"({"path":"b.txt","content":"x"})" : R"({"path":"a.txt","content":"x"})");
+        CHECK_CASE(has(written, gap + "A hook objects to this: It doesn't compile." + gap + "Mind the tests." + gap + "Run make.") && !has(written, "Look for it."), written);
+        CHECK_CASE(lines_of(log).size() == 2, read_file_str(log));
+        const std::string missing = call("read", R"({"path":"missing.txt"})");
+        CHECK_CASE(has(missing, gap + "Mind the tests." + gap + "Look for it.") && !has(missing, "Run make."), missing);
+        const auto inputs = lines_of(log);
+        CHECK_CASE(inputs.size() == 1 && field(inputs[0], "tool_name") == "\"Read\"" && has(field(inputs[0], "error"), "missing.txt") && field(inputs[0], "is_interrupt") == "false" &&
+                       field(inputs[0], "tool_response").empty(), read_file_str(log));
+    }
+
+    for (const auto& [output, expected] : {
+             std::pair{R"("text")", "text"}, {R"({"stdout": "a", "stderr": "b", "interrupted": false})", "a\nb"}, {R"({"type": "text", "file": {"filePath": "/a", "content": "c"}})", "c"},
+             {R"([{"type": "text", "text": "d"}, {"type": "text", "text": "e"}])", "d\ne"}, {R"({"content": [{"type": "text", "text": "f"}]})", "f"}, {R"({"count": 2})", R"({"count":2})"},
+         }) {
+        proteus::HookEngine engine;
+        add_hook(engine, {"PostToolUse", {"--answer", "0", std::string(R"({"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": )") + output + "}}"}});
+        const auto r = engine.fire(proteus::HookEvent::PostToolUse, R"({"tool":"shell","input":{},"output":"secret"})", "shell");
+        CHECK_CASE(r.updated_output == expected, std::string(output) + ": " + r.updated_output.value_or("nothing"));
+    }
+    // A command's result has the form that it has there.
+    proteus::HookEngine engine;
+    add_hook(engine, {"PostToolUse", {"--answer", "0", "", log}});
+    add_hook(engine, {"PostToolUseFailure", {"--answer", "0", "", log}});
+    (void)unlink(log.c_str());
+    (void)engine.fire(proteus::HookEvent::PostToolUse, R"({"tool":"shell","input":{},"output":"exit_code: 0\nfine"})", "shell");
+    (void)engine.fire(proteus::HookEvent::PostToolUse, R"({"tool":"shell","input":{},"output":"exit_code: 3 (12 s)\noops","isError":true})", "shell");
+    const auto inputs = lines_of(log);
+    CHECK_CASE(inputs.size() == 2 && field(inputs[0], "tool_response") == R"({"stdout":"fine","stderr":"","interrupted":false,"isImage":false})" &&
+                   field(inputs[1], "error") == R"("Exit code 3\noops")", read_file_str(log));
 }
 
 // Whoever starts the packed program can't change these files.

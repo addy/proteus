@@ -47,6 +47,9 @@ bool splits_plainly(std::string_view cmd, const ShellContext& ctx);
 // The words without sudo, env, VAR=value, $x = and the like in front.
 std::vector<std::string> without_wrappers(std::vector<std::string> words);
 
+// Whether a text fits a pattern in which * stands for any text, also one with slashes, and ? for one character.
+bool fits_wildcards(std::string_view pattern, std::string_view text);
+
 // Whether a deny or ask rule's pattern matches the command or any part of it.
 bool shell_pattern_hits(std::string_view pattern, std::string_view cmd, const ShellContext& ctx);
 

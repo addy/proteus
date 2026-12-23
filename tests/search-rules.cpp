@@ -462,7 +462,7 @@ TEST(the_question_about_a_command_names_the_rule) {
     EXPECT_EQ(ws.asked.at(0).summary, std::string("A rule forbids reading private/notes.txt: deny read **/private/**"));
     EXPECT_TRUE(!runs(ws, "touch new.txt"));
     EXPECT_EQ(ws.asked.at(0).summary, std::string("Run shell command"));
-    const std::string hook = "sure?";
+    const proteus::HookVerdict hook{.allows = false, .question = "sure?"};
     ws.asked.clear();
     (void)ws.perms.check(command(ws, "cat private/notes.txt"), &hook);
     EXPECT_EQ(ws.asked.at(0).summary, std::string("A hook asks: sure?. A rule forbids reading private/notes.txt: deny read **/private/**"));

@@ -1,5 +1,6 @@
 #include "core/agent_loop.hpp"
 
+#include "core/json_file.hpp"
 #include "core/piped_input.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
@@ -531,8 +532,9 @@ static std::string make_hook_payload(const std::string& session_id,
     return out;
 }
 
-static std::string extract_path_from_args(const std::string& args_json) {
-    yyjson_doc* d = yyjson_read(args_json.c_str(), args_json.size(), 0);
+static std::string extract_path_from_args(const std::string& tool_name, const std::string& args_json) {
+    const std::string args = usual_tool_args(tool_name, args_json);
+    yyjson_doc* d = yyjson_read(args.c_str(), args.size(), 0);
     if (!d) return "";
     std::string p = j_str(yyjson_doc_get_root(d), "path");
     yyjson_doc_free(d);
@@ -1181,6 +1183,31 @@ Status AgentLoop::apply_dry_run_changes() {
 
 AgentLoop::~AgentLoop() { close_session(); }
 
+HookOutcome AgentLoop::fire_hooks(HookEvent ev, const std::string& payload, const std::string& subject,
+                                  std::vector<std::pair<std::string, std::string>> facts,
+                                  const std::function<bool()>& should_cancel) const {
+    if (!hooks_) return {};
+    const bool about_another = ev == HookEvent::SubagentStart;  // which has its own name and type
+    facts.emplace_back("model", cfg_.model);
+    if (permissions_) facts.emplace_back("permission_mode", approval_mode_name(permissions_->mode()));
+    if (cfg_.subagent_depth > 0 && !about_another) {
+        facts.emplace_back("agent_id", cfg_.subagent_id);
+        facts.emplace_back("agent_type", cfg_.subagent_role);
+    }
+    return hooks_->fire(ev, add_hook_facts(payload, facts), subject, should_cancel);
+}
+
+void AgentLoop::remember_stop(const HookOutcome& hooks) {
+    if (!hooks.stop) return;
+    std::lock_guard<std::mutex> lock(stop_mu_);
+    if (!stop_) stop_ = trim(*hooks.stop);
+}
+
+std::optional<std::string> AgentLoop::wanted_stop() const {
+    std::lock_guard<std::mutex> lock(stop_mu_);
+    return stop_;
+}
+
 // Names of the parts that the model is told about, see FrozenPrefix::told.
 static constexpr const char* kInstructionsSection = "instructions:";  // and the file
 static constexpr const char* kMcpSection = "mcp";
@@ -1267,7 +1294,8 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
             found = true;
         }
     }
-    if (session_started_) close_session();
+    const bool another = session_started_;
+    if (another) close_session(found ? "resume" : "clear");
     session_id_ = session.id;
     session_lock_ = std::move(lock);
     parent_session_id_ = session.parent_session_id;
@@ -1402,14 +1430,9 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
                 return dec;
             });
     }
-    if (hooks_) {
-        std::string payload = make_hook_payload(session_id_, "", "{}", "", false, "",
-                                                cfg_.workspace_dir);
-        auto out = hooks_->fire(HookEvent::SessionStart, payload, "SessionStart");
-        if (!out.extra_context.empty()) {
-            session_extra_context_ = out.extra_context;
-        }
-    }
+    const char* source = found ? "resume" : another ? "clear" : "startup";
+    session_extra_context_ = fire_hooks(HookEvent::SessionStart, make_hook_payload(session_id_, "", "{}", "", false, "", cfg_.workspace_dir),
+                                        "SessionStart", {{"source", source}}).extra_context;
     return Status::Ok();
 }
 
@@ -1430,10 +1453,9 @@ void AgentLoop::delete_spill_dir() {
     spill_dir_.clear();
 }
 
-void AgentLoop::close_session() {
-    if (session_started_ && hooks_) {
-        std::string payload = make_hook_payload(session_id_, "", "{}");
-        (void)hooks_->fire(HookEvent::SessionEnd, payload, "SessionEnd");
+void AgentLoop::close_session(const std::string& reason) {
+    if (session_started_) {
+        (void)fire_hooks(HookEvent::SessionEnd, make_hook_payload(session_id_, "", "{}"), "SessionEnd", {{"reason", reason}});
     }
     session_started_ = false;
     {
@@ -1979,14 +2001,13 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
         const auto cancelled = [&] { return sreq.cancelled && sreq.cancelled(); };
         const char* const kCancelled = "The request was cancelled";
         std::string perm_tool = "mcp_sampling:" + sreq.server_name;
-        if (hooks_) {
-            std::string payload = make_hook_payload(session_id_, perm_tool,
-                                                    "{\"server\":\"" + sreq.server_name + "\"}");
-            auto ho = hooks_->fire(HookEvent::McpSampling, payload, perm_tool, sreq.cancelled);
-            if (ho.action == HookAction::Deny) {
-                return Result<McpSamplingResponse>::Err("MCP sampling blocked by hook: " + ho.reason);
-            }
-            if (ends_soon()) return Result<McpSamplingResponse>::Err("Proteus is ending");
+        const auto ho = fire_hooks(HookEvent::McpSampling, make_hook_payload(session_id_, perm_tool, "{\"server\":" + json_quoted(sreq.server_name) + "}"), perm_tool, {},
+                                   sreq.cancelled);
+        if (ho.action == HookAction::Deny) {
+            return Result<McpSamplingResponse>::Err("MCP sampling blocked by hook: " + ho.reason);
+        }
+        if (ends_soon()) {
+            return Result<McpSamplingResponse>::Err("Proteus is ending");
         }
         if (cancelled()) return Result<McpSamplingResponse>::Err(kCancelled);
 
@@ -2041,17 +2062,14 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
 McpClient::ElicitationHandler AgentLoop::make_mcp_elicitation_handler(
     McpClient::ElicitationHandler ui_prompt) {
     return [this, prompt_fn = std::move(ui_prompt)](const McpElicitationRequest& ereq) -> McpElicitationResponse {
-        if (hooks_) {
-            std::string payload = make_hook_payload(
-                session_id_, "mcp_elicitation:" + ereq.server_name,
-                "{\"server\":\"" + ereq.server_name + "\"}");
-            auto ho = hooks_->fire(HookEvent::McpElicitation, payload,
-                                   "mcp_elicitation:" + ereq.server_name, ereq.cancelled);
-            if (ho.action == HookAction::Deny) {
-                return McpElicitationResponse{"decline", "{}"};
-            }
-        }
+        const std::string subject = "mcp_elicitation:" + ereq.server_name;
+        std::string asked = "{\"server\":" + json_quoted(ereq.server_name) + ",\"message\":" + json_quoted(ereq.message);
+        if (const JsonFile schema("the schema", ereq.requested_schema_json); schema.root()) asked += ",\"requested_schema\":" + ereq.requested_schema_json;
+        const auto ho = fire_hooks(HookEvent::McpElicitation, make_hook_payload(session_id_, subject, asked + "}"), subject, {}, ereq.cancelled);
+        if (ho.action == HookAction::Deny) return McpElicitationResponse{"decline", "{}"};
         if (ereq.cancelled && ereq.cancelled()) return McpElicitationResponse{"cancel", "{}"};
+        // A hook of the user can also answer for them.
+        if (ho.action == HookAction::Allow && ho.updated_input) return McpElicitationResponse{"accept", *ho.updated_input};
         return prompt_fn ? prompt_fn(ereq) : default_cli_elicitation_prompt(ereq);
     };
 }
@@ -2589,12 +2607,13 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
         }
     };
 
-    bool force_ask = false;
-    std::string force_ask_reason;
+    const std::vector<std::pair<std::string, std::string>> facts{{"tool_use_id", generate_id("call")}};
+    std::optional<HookVerdict> verdict;
     if (hooks_) {
         std::string payload = make_hook_payload(session_id, "tool:promote", effective_spec,
                                                 "", false, parent_call_id, cfg_.workspace_dir);
-        auto ho = hooks_->fire(HookEvent::PreToolUse, payload, "tool:promote");
+        const auto ho = fire_hooks(HookEvent::PreToolUse, payload, "tool:promote", facts);
+        verdict = verdict_of(ho);
         if (ho.updated_input.has_value()) {
             effective_spec = *ho.updated_input;
             if (Status rpst = parse_and_validate_spec(effective_spec, def, scope, overwrite, target);
@@ -2609,10 +2628,6 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
             return Result<PromotedToolDef>::Err(msg);
         }
         if (ends_soon()) return Result<PromotedToolDef>::Err("Cancelled before the call");
-        if (ho.action == HookAction::Ask) {
-            force_ask = true;
-            force_ask_reason = ho.reason;
-        }
     }
 
     if (const std::string why = why_only_for_session(scope, caller); !why.empty()) {
@@ -2628,7 +2643,7 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
             def.name + " (" + tool_promote_scope_name(scope) + ")";
         PermissionRequest preq{"tool:promote", target, summary,
                                sanitize_terminal_preview(def.source_ts)};
-        auto dec = permissions_->check(preq, force_ask ? &force_ask_reason : nullptr);
+        auto dec = permissions_->check(preq, verdict ? &*verdict : nullptr);
         decision_label = dec.decision_label;
         if (!dec.allowed) {
             std::string msg = "Permission denied: " + dec.reason;
@@ -2661,7 +2676,7 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
     if (hooks_) {
         std::string payload = make_hook_payload(session_id, "tool:promote", effective_spec,
                                                 summary, false, parent_call_id, cfg_.workspace_dir);
-        (void)hooks_->fire(HookEvent::PostToolUse, payload, "tool:promote");
+        (void)fire_hooks(HookEvent::PostToolUse, payload, "tool:promote", facts);
     }
     return saved;
 }
@@ -2713,12 +2728,13 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
         }
     };
 
-    bool force_ask = false;
-    std::string force_ask_reason;
+    const std::vector<std::pair<std::string, std::string>> facts{{"tool_use_id", generate_id("call")}};
+    std::optional<HookVerdict> verdict;
     if (hooks_) {
         std::string payload = make_hook_payload(session_id, "tool:promote", args_json,
                                                 "", false, parent_call_id, cfg_.workspace_dir);
-        auto ho = hooks_->fire(HookEvent::PreToolUse, payload, "tool:promote");
+        const auto ho = fire_hooks(HookEvent::PreToolUse, payload, "tool:promote", facts);
+        verdict = verdict_of(ho);
         if (ho.updated_input.has_value()) {
             args_json = *ho.updated_input;
             yyjson_doc* udoc = yyjson_read(args_json.c_str(), args_json.size(), 0);
@@ -2760,10 +2776,6 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
             return Status::Err(msg);
         }
         if (ends_soon()) return Status::Err("Cancelled before the call");
-        if (ho.action == HookAction::Ask) {
-            force_ask = true;
-            force_ask_reason = ho.reason;
-        }
     }
 
     if (const std::string why = why_only_for_session(scope, caller); !why.empty()) {
@@ -2777,7 +2789,7 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
                                "Delete promoted micro-tool " + eff_name + " (" +
                                    tool_promote_scope_name(scope) + ")",
                                ""};
-        auto dec = permissions_->check(preq, force_ask ? &force_ask_reason : nullptr);
+        auto dec = permissions_->check(preq, verdict ? &*verdict : nullptr);
         decision_label = dec.decision_label;
         if (!dec.allowed) {
             std::string msg = "Permission denied: " + dec.reason;
@@ -2809,7 +2821,7 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
     if (hooks_) {
         std::string payload = make_hook_payload(session_id, "tool:promote", args_json,
                                                 summary, false, parent_call_id, cfg_.workspace_dir);
-        (void)hooks_->fire(HookEvent::PostToolUse, payload, "tool:promote");
+        (void)fire_hooks(HookEvent::PostToolUse, payload, "tool:promote", facts);
     }
     return Status::Ok();
 }
@@ -2932,16 +2944,20 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
         }
     }
 
+    const std::string sub_id = generate_id("sa");
+    AgentConfig child_cfg = cfg_;
+    child_cfg.subagent_id = sub_id;
+    child_cfg.subagent_role = role;
     if (hooks_) {
-        std::string payload = make_hook_payload(session_id_, "subagent", args_json);
-        auto ho = hooks_->fire(HookEvent::SubagentStart, payload, "subagent", should_cancel);
+        const auto ho = fire_hooks(HookEvent::SubagentStart, make_hook_payload(session_id_, "subagent", args_json), "subagent",
+                                   {{"agent_id", sub_id}, {"agent_type", role}}, should_cancel);
         if (ho.action == HookAction::Deny) {
             return {"Subagent blocked by hook: " + ho.reason, true, "", "deny"};
         }
         if (ends_soon() || (should_cancel && should_cancel())) return {"Error: Cancelled before the subagent started", true, "", "deny"};
+        if (!ho.extra_context.empty()) child_cfg.system_prompt += "\n\n" + ho.extra_context;
     }
 
-    AgentConfig child_cfg = cfg_;
     child_cfg.dry_run = dry_run_.load();
     child_cfg.subagent_depth = cfg_.subagent_depth + 1;
     if (dry_run_.load() && use_worktree) {
@@ -3000,7 +3016,6 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
     }
 
     auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
-    std::string sub_id = generate_id("sa");
     BackgroundTracker* tracker = bg_tracker_;
     if (tracker) {
         tracker->register_subagent(sub_id, role, sub_prompt, /*is_sync=*/!background,
@@ -3134,6 +3149,8 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
                     res.output += "\n\n[The subagent used up its " + std::to_string(child.config().max_turns) +
                                   " turns, so its work may not be finished. Split the task, or start another "
                                   "subagent for the rest.]";
+                } else if (tr.value->incomplete_kind == "stopped_by_hook") {
+                    res.output += (res.output.empty() ? "[" : "\n\n[") + tr.value->incomplete_reason + "]";
                 } else if (!tr.value->incomplete_reason.empty()) {
                     res.output += "\n\n[The subagent's answer was cut off at the output limit. "
                                   "Split the task, or ask for a shorter answer.]";
@@ -3174,6 +3191,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
             if (hooks_ptr) {
                 std::string payload = make_hook_payload(child_session_id, "subagent", args_json,
                                                         res.output, res.is_error);
+                payload = add_hook_facts(payload, {{"agent_id", sub_id}, {"agent_type", child_cfg.subagent_role}});
                 (void)hooks_ptr->fire(HookEvent::SubagentEnd, payload, "subagent");
             }
             return res;
@@ -3337,23 +3355,23 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
     }
 
     // 1. PreToolUse hooks (in-process JS plugins + external shell hooks)
-    bool force_ask = false, args_changed = false;
-    std::string force_ask_reason;
+    bool args_changed = false;
+    HookOutcome before;
+    std::vector<std::pair<std::string, std::string>> facts;
     if (hooks_) {
+        facts.emplace_back("tool_use_id", generate_id("call"));
+        if (tool_name == "shell") facts.emplace_back("shell", resolve_shell_spec(cfg_.shell).kind);
         std::string payload = make_hook_payload(session_id_, hook_name, effective_args,
                                                 "", false, parent_call_id, hook_cwd);
-        auto ho = hooks_->fire(HookEvent::PreToolUse, payload, hook_name, should_cancel);
-        if (ho.updated_input.has_value()) {
-            args_changed = *ho.updated_input != effective_args;
-            effective_args = *ho.updated_input;
+        before = fire_hooks(HookEvent::PreToolUse, payload, hook_name, facts, should_cancel);
+        remember_stop(before);
+        if (before.updated_input) {
+            args_changed = *before.updated_input != effective_args;
+            effective_args = *before.updated_input;
         }
-        if (ho.action == HookAction::Deny) return refuse("Blocked by PreToolUse hook: " + ho.reason);
+        if (before.action == HookAction::Deny) return refuse(output_after_hooks("Blocked by PreToolUse hook: " + before.reason, before, {}));
         // The hook may have had no time for its decision.
         if (ends_soon() || (should_cancel && should_cancel())) return {"Error: Cancelled before the call", true, "", "deny"};
-        if (ho.action == HookAction::Ask) {
-            force_ask = true;
-            force_ask_reason = ho.reason;
-        }
     }
 
     auto apply_post_hook = [&](ToolExecutionResult res) {
@@ -3368,16 +3386,9 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
                 if (esc_ms == 0 && should_cancel && should_cancel()) esc_ms = unix_now_ms();
                 return esc_ms > 0 && unix_now_ms() - esc_ms > 2000;
             };
-            auto ho = hooks_->fire(HookEvent::PostToolUse, payload, hook_name, stop);
-            if (ho.cut_off) {
-                res.output = "[This call may have been carried out. Its output isn't shown, because a hook was stopped before it was done with it]";
-            } else if (ho.updated_output.has_value()) {
-                res.output = *ho.updated_output;
-            }
-            if (!ho.extra_context.empty()) {
-                if (!res.output.empty()) res.output += "\n\n";
-                res.output += ho.extra_context;
-            }
+            const auto after = fire_hooks(HookEvent::PostToolUse, payload, hook_name, facts, stop);
+            remember_stop(after);
+            res.output = output_after_hooks(std::move(res.output), before, after);
         }
         return res;
     };
@@ -3390,7 +3401,8 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
 
     // A hook that wants a confirmation gets it through the permission check of the tool itself, so
     // the user sees the real call and answers once.
-    const std::string* hook_question = force_ask ? &force_ask_reason : nullptr;
+    const std::optional<HookVerdict> hooks_say = verdict_of(before);
+    const HookVerdict* const verdict = hooks_say ? &*hooks_say : nullptr;
 
     const auto logged = [&](ToolExecutionResult res, const std::string& decision, const std::string& id = "") {
         if (store_ && store_->is_open() && !session_id_.empty()) {
@@ -3411,8 +3423,8 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
 
     // 2. Code Mode tools: tool_search & code_exec
     if (tool_name == "tool_search") {
-        if (hook_question && permissions_) {
-            auto dec = permissions_->check({"tool_search", "tools", "Search tools", effective_args}, hook_question);
+        if (verdict && permissions_) {
+            auto dec = permissions_->check({"tool_search", "tools", "Search tools", effective_args}, verdict);
             if (!dec.allowed) return {"Permission denied: " + dec.reason, true, "", dec.decision_label};
         }
         yyjson_doc* d = yyjson_read(effective_args.c_str(), effective_args.size(), 0);
@@ -3456,7 +3468,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         PermissionDecision dec{true, decision_label, ""};
         if (permissions_) {
             PermissionRequest preq{"code_exec", "quickjs-ng", "Execute Code Mode script", effective_args};
-            dec = permissions_->check(preq, hook_question);
+            dec = permissions_->check(preq, verdict);
             decision_label = dec.decision_label;
         }
         t0 = unix_now_ms();  // leaves out the time the question was open
@@ -3516,7 +3528,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
     if (tool_name == "update_steps") {
         if (permissions_) {
             PermissionRequest preq{"update_steps", "steps", "Update live step checklist", effective_args};
-            auto dec = permissions_->check(preq, hook_question);
+            auto dec = permissions_->check(preq, verdict);
             if (!dec.allowed) return {"Permission denied: " + dec.reason, true, "", dec.decision_label};
         }
         return apply_post_hook(run_update_steps_tool(effective_args));
@@ -3524,7 +3536,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
 
     if (tool_name == "subagent") {
         PermissionDecision dec{true, "allow", ""};
-        if (permissions_) dec = permissions_->check({"subagent", "child-agent", "Spawn in-process subagent", effective_args}, hook_question);
+        if (permissions_) dec = permissions_->check({"subagent", "child-agent", "Spawn in-process subagent", effective_args}, verdict);
         t0 = unix_now_ms();
         if (!dec.allowed) return logged({"Permission denied: " + dec.reason, true, "", dec.decision_label}, dec.decision_label);
         ToolExecutionResult res = run_subagent_tool(effective_args, should_cancel);
@@ -3536,7 +3548,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
     // 4. Plugin-registered JS tools
     if (hooks_ && hooks_->has_plugin_tool(tool_name)) {
         PermissionDecision dec{true, "allow", ""};
-        if (permissions_) dec = permissions_->check({tool_name, "plugin", "Execute plugin tool " + tool_name, effective_args}, hook_question);
+        if (permissions_) dec = permissions_->check({tool_name, "plugin", "Execute plugin tool " + tool_name, effective_args}, verdict);
         t0 = unix_now_ms();
         if (!dec.allowed) return logged({"Permission denied: " + dec.reason, true, "", dec.decision_label}, dec.decision_label);
         return apply_post_hook(logged(from_others(hooks_->execute_plugin_tool(tool_name, effective_args, should_cancel)), dec.decision_label));
@@ -3628,11 +3640,11 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
     if (mcp_) {
         if (is_mcp_tool) {
             return apply_post_hook(from_others(mcp_->execute_tool(mcp_server, mcp_tool, effective_args, session_id_, parent_call_id,
-                                                                  hook_question, should_cancel, spill_dir_)));
+                                                                  verdict, should_cancel, spill_dir_)));
         }
         if (!resource.tool_name.empty()) {
             PermissionDecision dec{true, "allow", ""};
-            if (permissions_) dec = permissions_->check(resource, hook_question);
+            if (permissions_) dec = permissions_->check(resource, verdict);
             t0 = unix_now_ms();  // leaves out the time the question was open
             ToolExecutionResult res{"Permission denied: " + dec.reason, true, "", dec.decision_label};
             if (dec.allowed && lists_resources) {
@@ -3702,12 +3714,14 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
                 log_promoted_deny("deny", msg);
                 return {msg, true, "", "deny"};
             }
+            // A rule for the bare name counts, too, if nothing else would ask.
+            const bool no_other_question = eff == PermissionEffect::Allow || (verdict && verdict->allows);
             const PermissionRequest& check_req =
-                ((bare_locked_ask || (bare_explicit_ask && eff == PermissionEffect::Allow)) &&
+                ((bare_locked_ask || (bare_explicit_ask && no_other_question)) &&
                  bare_eff == PermissionEffect::Ask)
                     ? bare_req
                     : preq;
-            auto dec = permissions_->check(check_req, hook_question);
+            auto dec = permissions_->check(check_req, verdict);
             decision_label = dec.decision_label;
             if (!dec.allowed) {
                 std::string msg = "Permission denied: " + dec.reason;
@@ -3792,7 +3806,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
     rt.overlay = overlay_;
     rt.http = http_;
     rt.permissions = permissions_;
-    rt.hook_question = hook_question;
+    rt.hook_verdict = verdict;
     rt.store = store_;
     rt.shell_tasks = shell_tasks_;
     rt.bg_tracker = bg_tracker_;
@@ -3828,7 +3842,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
     if (!res.is_error && cfg_.enable_instructions && overlay_ &&
         (tool_name == "read" || tool_name == "write" || tool_name == "edit" ||
          tool_name == "glob" || tool_name == "grep")) {
-        std::string touched = extract_path_from_args(effective_args);
+        std::string touched = extract_path_from_args(tool_name, effective_args);
         if (!touched.empty()) {
             const FileRules rules = file_rules("read");
             std::vector<std::string> to_ask;
@@ -3855,7 +3869,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
     }
     // Record successful writes/edits (including nested Code Mode calls) for verify.ts.
     if (!res.is_error && !dry_run_.load() && (tool_name == "write" || tool_name == "edit")) {
-        std::string touched = extract_path_from_args(effective_args);
+        std::string touched = extract_path_from_args(tool_name, effective_args);
         std::string abs_path = touched.empty()
                                    ? ""
                                    : normalize_slashes(resolve_workspace_path(cfg_.workspace_dir, touched));
@@ -4003,8 +4017,8 @@ Result<AgentLoop::Summary> AgentLoop::get_claudes_summary(size_t count, const st
     return Res::Ok(std::move(out));
 }
 
-Result<CompactSummary> AgentLoop::compact(const std::string& focus, const std::function<bool()>& should_cancel,
-                                          bool too_long) {
+Result<CompactSummary> AgentLoop::compact(const std::string& wanted, const std::function<bool()>& should_cancel,
+                                          CompactCause cause) {
     using Res = Result<CompactSummary>;
     const auto cancelled = [&]() { return should_cancel && should_cancel(); };
     if (!http_ || cfg_.model.empty()) return Res::Err("No model is configured.");
@@ -4017,14 +4031,19 @@ Result<CompactSummary> AgentLoop::compact(const std::string& focus, const std::f
     out.tokens_before = context_tokens();
     // What stays may take half of the room behind the system prompt and the tools. The model's window can be smaller than
     // we think.
-    const int64_t room = too_long ? std::min(facts.room, out.tokens_before) : facts.room;
+    const int64_t room = cause == CompactCause::TooLong ? std::min(facts.room, out.tokens_before) : facts.room;
     const size_t cut = messages_to_summarize(std::max<int64_t>((room - estimate_tokens({}, true)) / 2, 1000));
     if (cut == 0) return Res::Ok(std::move(out));
 
+    std::string focus = wanted;
     std::string note;  // what the model has to know word for word
     if (hooks_) {
-        const auto ho = hooks_->fire(HookEvent::PreCompact, make_hook_payload(session_id_, "compact", "{}"), "PreCompact",
-                                     should_cancel);
+        const auto ho = fire_hooks(HookEvent::PreCompact, make_hook_payload(session_id_, "compact", "{}"), "PreCompact",
+                                   {{"trigger", cause == CompactCause::Asked ? "manual" : "auto"}, {"custom_instructions", wanted}}, should_cancel);
+        if (ho.action == HookAction::Deny) {
+            return Res::Err("A PreCompact hook doesn't let Proteus compact the conversation" + (is_blank_text(ho.reason) ? "." : ": " + ho.reason));
+        }
+        if (!ho.instructions.empty()) focus += (focus.empty() ? "" : "\n") + ho.instructions;
         if (!ho.extra_context.empty()) note = "Keep to this:\n" + ho.extra_context;
     }
 
@@ -4090,6 +4109,13 @@ Result<CompactSummary> AgentLoop::compact(const std::string& focus, const std::f
     turns_since_last_fold_ = 0;
     next_prune_at_tokens_ = 0;
     last_turn_cache_miss_ = false;
+
+    if (hooks_) {
+        const auto ho = fire_hooks(HookEvent::SessionStart, make_hook_payload(session_id_, "", "{}", "", false, "", cfg_.workspace_dir),
+                                   "SessionStart", {{"source", "compact"}});
+        // The system prompt still has what they said at the start of the session.
+        if (session_extra_context_.find(ho.extra_context) == std::string::npos) note += (note.empty() ? "" : "\n\n") + ho.extra_context;
+    }
 
     const auto plan = steps();
     if (std::any_of(plan.begin(), plan.end(), [](const PlanStep& s) {
@@ -4320,7 +4346,7 @@ Result<std::string> AgentLoop::run_prompt_hooks(const std::string& typed, const 
         session_id_, "prompt",
         "{\"prompt\":" + serialize_message_json(hook_prompt_msg) + "}",
         "", false, "", cfg_.workspace_dir, false, prompt);
-    auto ho = hooks_->fire(HookEvent::PrePrompt, payload, "PrePrompt", should_cancel);
+    auto ho = fire_hooks(HookEvent::PrePrompt, payload, "PrePrompt", {}, should_cancel);
     if (ho.action == HookAction::Deny) {
         return Result<std::string>::Err("Prompt blocked by PrePrompt hook: " + ho.reason);
     }
@@ -4369,6 +4395,10 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                                         std::vector<ImageAttachment> images) {
     TurnSummary& summary = last_turn_;
     summary = {};
+    {
+        std::lock_guard<std::mutex> lock(stop_mu_);
+        stop_.reset();
+    }
     if (session_id_.empty()) {
         auto st = init_session();
         if (!st.ok()) return Result<TurnSummary>::Err(st.error->message);
@@ -4465,9 +4495,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     bool told_to_report = false;
     std::optional<Error> order_refused;  // what the server said before the reply after the results was there
     const std::string turn_limit = "The turn limit (" + std::to_string(cfg_.max_turns) + ") was reached";
-    const auto compact_and_tell = [&](const std::string& why, bool too_long) {
+    const auto compact_and_tell = [&](const std::string& why, CompactCause cause) {
         if (cbs.on_info) cbs.on_info(why + " Compacting it...");
-        auto res = compact("", cbs.should_cancel, too_long);
+        auto res = compact("", cbs.should_cancel, cause);
         if (res.ok() && !res.value->summary_text.empty()) {
             summary.total_input_tokens += res.value->input_tokens;
             summary.total_output_tokens += res.value->output_tokens;
@@ -4527,8 +4557,8 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         }
     } turn_track_guard(this, &modified_files, &verify_pipeline_dirty, &edited_since_last_verify);
 
-    auto resolve_tool_path = [&](const std::string& args_json) -> std::string {
-        std::string p = extract_path_from_args(args_json);
+    auto resolve_tool_path = [&](const std::string& tool, const std::string& args_json) -> std::string {
+        std::string p = extract_path_from_args(tool, args_json);
         if (p.empty()) return "";
         return normalize_slashes(resolve_workspace_path(cfg_.workspace_dir, p));
     };
@@ -4536,7 +4566,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     auto record_tool_outcome = [&](const ToolCall& tc, ToolResultMessage& tr_msg) {
         std::string path_key;
         if (tc.name == "edit" || tc.name == "write" || tc.name == "read") {
-            path_key = resolve_tool_path(tc.args_json);
+            path_key = resolve_tool_path(tc.name, tc.args_json);
         }
 
         if (tr_msg.is_error) {
@@ -4649,7 +4679,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             (!did_auto_compact || turns_since_auto_compact >= 4)) {
             const int64_t size = context_tokens();
             if (size >= context_limit()) {
-                const auto res = compact_and_tell("The conversation has reached " + compaction_count(size) + " tokens.", false);
+                const auto res = compact_and_tell("The conversation has reached " + compaction_count(size) + " tokens.", CompactCause::Size);
                 if (cbs.should_cancel && cbs.should_cancel()) {
                     return Result<TurnSummary>::Err("Cancelled by user");
                 }
@@ -4801,7 +4831,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             if (cfg_.auto_compact_percent > 0) {
                 advice = "Compacting it didn't help. Shorten the prompt, or use a model with a larger context window.";
                 if (!std::exchange(was_too_long, true)) {
-                    const auto res = compact_and_tell("The conversation is too long for the model.", true);
+                    const auto res = compact_and_tell("The conversation is too long for the model.", CompactCause::TooLong);
                     if (cbs.should_cancel && cbs.should_cancel()) {
                         return Result<TurnSummary>::Err("Cancelled by user");
                     }
@@ -5064,8 +5094,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 std::string payload = make_hook_payload(session_id_, "", "{}", summary.final_text,
                                                         false, "", cfg_.workspace_dir,
                                                         stop_blocks > 0);
-                auto ho = hooks_->fire(HookEvent::TurnEnd, payload, "TurnEnd", cbs.should_cancel);
-                if (ho.action == HookAction::Deny && !is_blank_text(ho.reason) && stop_blocks < 2) {
+                const auto ho = fire_hooks(HookEvent::TurnEnd, payload, "TurnEnd", {}, cbs.should_cancel);
+                if (ho.stop && !is_blank_text(*ho.stop) && cbs.on_notice) cbs.on_notice("A hook has stopped the turn: " + trim(*ho.stop));
+                if (ho.action == HookAction::Deny && !is_blank_text(ho.reason) && stop_blocks < 2 && !ho.stop) {
                     ++stop_blocks;
                     Message cont;
                     cont.role = Role::User;
@@ -5096,7 +5127,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             if (is_parallel_readonly_tool(tc.name)) {
                 if (tc.name == "tool_search") return true;
                 if (tc.name == "read") {
-                    if (extract_path_from_args(tc.args_json).empty()) return false;
+                    if (extract_path_from_args(tc.name, tc.args_json).empty()) return false;
                 }
                 if (permissions_) {
                     bool locked_ask = false;
@@ -5211,14 +5242,19 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         };
 
         for (size_t idx = 0; idx < assistant_msg.tool_calls.size();) {
-            if (cbs.should_cancel && cbs.should_cancel()) {
+            const auto skip_the_rest = [&](const char* why) {
                 for (; idx < assistant_msg.tool_calls.size(); ++idx) {
-                    tool_msg.tool_results.push_back(unfinished_call_result(
-                        assistant_msg.tool_calls[idx],
-                        "Error: interrupted by the user before this call started. It did not run."));
+                    tool_msg.tool_results.push_back(unfinished_call_result(assistant_msg.tool_calls[idx], why));
                 }
+            };
+            if (cbs.should_cancel && cbs.should_cancel()) {
+                skip_the_rest("Error: interrupted by the user before this call started. It did not run.");
                 add_message(std::move(tool_msg));
                 return Result<TurnSummary>::Err("Cancelled by user");
+            }
+            if (wanted_stop()) {
+                skip_the_rest("Error: a hook stopped the turn before this call started. It did not run.");
+                break;
             }
             if (idx > 0) save_results(tool_msg);
 
@@ -5234,7 +5270,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             if (batch_end - idx >= 2) {
                 run_parallel(idx, batch_end - idx, [&](const ToolCall& tc) {
                     if (tc.name != "read") return run_tool(tc);
-                    std::string p = extract_path_from_args(tc.args_json);
+                    std::string p = extract_path_from_args(tc.name, tc.args_json);
                     std::string abs_p = resolve_workspace_path(cfg_.workspace_dir, p);
                     FileStamp before = stat_file_stamp(abs_p);
                     ToolExecutionResult tr = run_tool(tc);
@@ -5343,6 +5379,12 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
         add_message(std::move(tool_msg));
         if (!changes.empty()) save_session_state();
+
+        if (const auto why = wanted_stop()) {
+            summary.incomplete_kind = "stopped_by_hook";
+            summary.incomplete_reason = "A hook has stopped the turn" + (why->empty() ? "." : ": " + *why);
+            return Result<TurnSummary>::Ok(turn_track_guard.finish());
+        }
     }
 
     if (is_blank_text(summary.final_text)) {

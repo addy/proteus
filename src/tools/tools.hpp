@@ -133,7 +133,7 @@ struct ToolRuntime {
     std::function<void(const std::string&)> on_output;
     std::function<bool(std::string_view)> has_tool;  // whether the model can use a tool, if it doesn't have all
     bool exclude_sensitive_files = false;
-    const std::string* hook_question = nullptr;  // a hook wants the user to confirm this call
+    const HookVerdict* hook_verdict = nullptr;  // what hooks say about this call
     bool typed_by_user = false;  // the user typed this command, so there is no question about it
     bool insecure_skip_verify = false;
     SearchLimits search_limits;
@@ -190,6 +190,11 @@ std::string describe_shell_tool(std::string_view shell_spec, bool windows_host);
 
 // Returns schemas for all built-in Milestone 2 tools.
 std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec = "");
+
+// The arguments of a call with the documented names of the parameters. The tools also take others, such as "file_path" for
+// "path", but whoever checks a call shouldn't have to know them. Of two that mean the same, this keeps the one that the
+// tool uses.
+std::string usual_tool_args(const std::string& tool_name, const std::string& args_json);
 
 // Builds a PermissionRequest for a built-in tool call before executing it.
 PermissionRequest build_builtin_permission_request(const std::string& workspace_dir,

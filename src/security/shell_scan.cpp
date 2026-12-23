@@ -882,9 +882,11 @@ static std::string plain_punctuation(std::string_view s) {
     return out;
 }
 
-// * stands for anything here, also across slashes.
-static bool wide_match(std::string_view p, std::string_view t) {
-    size_t pi = 0, ti = 0, star = kNone, mark = 0;
+}  // namespace shscan
+
+bool fits_wildcards(std::string_view p, std::string_view t) {
+    constexpr size_t kNowhere = std::string_view::npos;
+    size_t pi = 0, ti = 0, star = kNowhere, mark = 0;
     while (ti < t.size()) {
         if (pi < p.size() && p[pi] == '*') {
             star = pi++;
@@ -892,7 +894,7 @@ static bool wide_match(std::string_view p, std::string_view t) {
         } else if (pi < p.size() && (p[pi] == '?' || p[pi] == t[ti])) {
             ++pi;
             ++ti;
-        } else if (star != kNone) {
+        } else if (star != kNowhere) {
             pi = star + 1;
             ti = ++mark;
         } else {
@@ -902,8 +904,6 @@ static bool wide_match(std::string_view p, std::string_view t) {
     while (pi < p.size() && p[pi] == '*') ++pi;
     return pi == p.size();
 }
-
-}  // namespace shscan
 
 std::vector<ScannedCommand> scan_shell_commands(std::string_view cmd, const ShellContext& ctx, bool fill_in) {
     std::vector<ScannedCommand> out;
@@ -977,8 +977,8 @@ std::vector<std::string> without_wrappers(std::vector<std::string> words) {
 
 bool shell_pattern_hits(std::string_view pattern, std::string_view cmd, const ShellContext& ctx) {
     auto hit = [&](const std::string& text) {
-        return shscan::wide_match(pattern, text) ||
-               (ctx.windows && shscan::wide_match(to_lower(pattern), to_lower(text)));
+        return fits_wildcards(pattern, text) ||
+               (ctx.windows && fits_wildcards(to_lower(pattern), to_lower(text)));
     };
     if (hit(std::string(cmd)) || hit(trim(cmd))) return true;
     for (const ScannedCommand& c : scan_shell_commands(cmd, ctx)) {
