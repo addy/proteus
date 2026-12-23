@@ -1001,7 +1001,8 @@ ApprovalResult PermissionEngine::read_cli_answer(TerminalQuestion& terminal) {
 
 bool PermissionEngine::hook_can_approve(const PermissionRequest& req, bool a_rule_asks) const {
     if (a_rule_asks || req.tool_name != "shell") return !a_rule_asks;
-    return !may_name_secret(req.target, req.shell) && named_file_with_rule(complete(req)).empty();
+    const PermissionRequest full = complete(req);
+    return !may_name_secret(full.target, full.shell) && !names_closed_file(full.target, full.shell);
 }
 
 PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const HookVerdict* hook) {
