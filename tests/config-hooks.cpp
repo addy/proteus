@@ -1854,6 +1854,35 @@ TEST(a_hook_cannot_approve_commands_with_secret_files) {
     EXPECT_EQ(decide("cp .env y", "bash", ""), std::string("yolo"));
 }
 
+// Rules for files also count for the commands that name them.
+TEST(a_hook_cannot_approve_commands_with_files_that_have_a_rule) {
+    using enum proteus::PermissionEffect;
+    const proteus::HookVerdict yes{.allows = true};
+    for (const proteus::PermissionEffect effect : {Deny, Ask}) {
+        AgentRig rig("proteus_rule_commands", "");
+        rig.perms.set_yolo(false);
+        rig.perms.set_non_interactive(true);
+        rig.perms.add_rule({effect, "read", "private/**", "config"});
+        add_hook(rig.hooks, {"PreToolUse", {"--answer", "0", R"({"decision": "allow"})"}, false});
+        EXPECT_TRUE(proteus::ensure_dir_recursive(rig.ws + "/private"));
+        for (const char* file : {"private/notes.txt", "notes.txt"}) write_file_str(rig.ws + "/" + file, "x");
+        for (const auto& [command, approved] : {std::pair{"cat private/notes.txt", false}, {"cp private/notes.txt x", false}, {"cd private; cp notes.txt x", false},
+                                                {"cp notes.txt x", true}, {"npm test", true}}) {
+            const std::string what = std::string(proteus::permission_effect_name(effect)) + ", " + command + ": ";
+            proteus::PermissionRequest request{"shell", command, "", ""};
+            request.shell = {.kind = "bash", .workspace_dir = rig.ws};
+            const auto decision = rig.perms.check(request, &yes);
+            CHECK_CASE(decision.decision_label == (approved ? "allow_hook" : "deny"), what + decision.decision_label);
+            CHECK_CASE(approved || (has(decision.reason, "a rule ") && has(decision.reason, " read private/**")), what + decision.reason);
+
+            const proteus::CassetteEntry recorded{"1", "", "shell", "{\"command\":" + json_quote(command) + "}", "allow_once", false, ""};
+            const auto report = proteus::replay_entries_policies({recorded}, "test", rig.ws, &rig.perms, &rig.hooks);
+            EXPECT_TRUE(report.ok() && report.value->steps.size() == 1);
+            CHECK_CASE(report.value->steps[0].replayed_decision == (approved ? "allow_hook" : "ask"), what + "the replay says " + report.value->steps[0].replayed_decision);
+        }
+    }
+}
+
 // Starts a program that keeps this one's output open, prints a text and ends.
 TEST_PROGRAM(leaves_running) {  // the text, the exit code, and the program
     proteus::ProgramStart start;
