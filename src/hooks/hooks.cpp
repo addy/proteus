@@ -137,6 +137,7 @@ struct HookRun {
     std::string failure{};     // what went wrong, for "This hook ...", such as "ended with exit code 1"
     bool unreadable = false;   // it has refused or changed something, but nobody can tell what
     bool other_shell = false;  // it may be for bash, but there is only PowerShell
+    bool only_text = false;    // it's a text for PowerShell and starts nothing
     std::string message{};     // for the user
 };
 
@@ -1337,6 +1338,18 @@ bool hook_is_json(std::string_view printed) {
     return json != nullptr;
 }
 
+// Whether PowerShell takes this for a text and not for a program: "C:\tools\guard.exe" with nothing in front of the quotes.
+bool hook_is_only_text(const std::string& command) {
+    const std::string text = trim(command);
+    if (text.size() < 2 || (text[0] != '"' && text[0] != '\'')) return false;
+    for (size_t i = 1; i < text.size(); ++i) {
+        if (text[0] == '"' && text[i] == '`') ++i;
+        else if (text[i] == text[0] && i + 1 < text.size() && text[i + 1] == text[0]) ++i;
+        else if (text[i] == text[0]) return i + 1 == text.size();
+    }
+    return false;
+}
+
 // The text of a hook that the model gets to read.
 std::string hook_context(const std::string& printed) {
     constexpr size_t kMost = 10000;
@@ -1387,6 +1400,11 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
         const ResolvedShell shell = spec.claude_code ? hook_shell_of_claude_code(spec.shell, shell_, is_win, other_shell) : resolve_shell_spec(shell_, is_win);
         std::string command = spec.command;
         const bool powershell = shell.kind == "powershell" || shell.kind == "pwsh";
+        if (powershell && hook_is_only_text(command)) {
+            HookRun nothing = cant_start("PowerShell only shows a text in quotes. Write & in front of it");
+            nothing.only_text = true;
+            return nothing;
+        }
         if (spec.claude_code && powershell) command = hook_replace(command, placeholder, "${env:CLAUDE_PROJECT_DIR}");
         auto call = prepare_shell_call(shell, command, "", is_win);
         if (!call.ok()) return cant_start(call.error->message);
@@ -1760,6 +1778,7 @@ HookOutcome HookEngine::fire(HookEvent ev,
             if (ev == HookEvent::PreCompact) run.outcome.instructions = std::exchange(run.outcome.extra_context, "");
             const bool guards = ev == HookEvent::PreToolUse && !spec.may_fail;
             if (run.other_shell && guards && strict.empty()) strict = "It is probably for bash, which isn't on this computer";
+            if (run.only_text && guards && strict.empty()) strict = "It may be there to refuse the call";
         }
         tell(event, run.message);
         if (add(outcome_of(std::move(run), ev, hook, hook, strict), spec.layer == Layer::Project)) return combined;

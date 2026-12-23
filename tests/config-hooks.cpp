@@ -1714,6 +1714,35 @@ TEST(hooks_get_the_whole_path_of_a_file) {
     if (links && realpath((base + "/elsewhere").c_str(), real)) CHECK_CASE(fire("link/../a.ts", "") == claude_path(std::string(real) + "/a.ts"), fire("link/../a.ts", ""));
 }
 
+// PowerShell only shows a text in quotes, and doesn't start what it names.
+TEST(powershell_hooks_have_to_start_something) {
+    using enum proteus::HookAction;
+    using enum proteus::HookEvent;
+    const std::string says = "can't start: PowerShell only shows a text in quotes. Write & in front of it";
+    struct Case { proteus::HookEvent event; std::string command, more; proteus::HookAction action; };
+    for (const Case& c : {
+             Case{PreToolUse, "\"$CLAUDE_PROJECT_DIR/.claude/hooks/guard.sh\"", "", Deny}, {PreToolUse, " '/a folder/guard.ps1' ", "", Deny},
+             {PreToolUse, "\"guard.sh\"", ", \"onFailure\": \"block\"", Deny}, {PreToolUse, "\"guard.sh\"", ", \"onFailure\": \"continue\"", Continue}, {PostToolUse, "\"guard.sh\"", "", Continue},
+         }) {
+        std::string told;
+        proteus::HookEngine engine;
+        engine.set_report_callback([&](const std::string& text) { told += text + "\n"; });
+        add_hooks(engine, std::string("{\"hooks\": {\"") + proteus::hook_event_name(c.event) + "\": [{\"hooks\": [{\"command\": " + json_quote(c.command) + ", \"shell\": \"powershell\"" + c.more + "}]}]}}");
+        const auto r = engine.fire(c.event, R"({"tool":"shell","input":{"command":"ls"}})", "shell");
+        CHECK_CASE(r.action == c.action && has(told, says) && has(r.reason, c.action == Deny ? says : ""), c.command + c.more + ": " + r.reason + told);
+    }
+    // With our own format, too. Another text than that is a command.
+    for (const auto& [command, only_text] : {std::pair{"'guard.exe'", true}, {"& 'guard.exe'", false}, {"'a' + 'b'", false}, {"\"a\"; \"b\"", false}}) {
+        proteus::HookEngine engine;
+        std::string told;
+        engine.set_report_callback([&](const std::string& text) { told += text + "\n"; });
+        engine.set_shell("powershell");
+        add_hooks(engine, "{\"hooks\": {\"PreToolUse\": [{\"command\": " + json_quote(command) + ", \"shell\": true}]}}");
+        const auto r = engine.fire(PreToolUse, R"({"tool":"shell","input":{"command":"ls"}})", "shell");
+        CHECK_CASE(r.action == Continue && has(told, says) == only_text, std::string(command) + ": " + told);
+    }
+}
+
 TEST(hooks_in_the_background_hold_up_nobody) {
     const std::string log = make_temp_dir("proteus_hook_background") + "/log.txt", content(150 * 1024, 'x');
     proteus::HookEngine engine;
