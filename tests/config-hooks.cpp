@@ -2486,7 +2486,7 @@ TEST(options_are_checked_before_anything_starts) {
     ScriptedServer server(says_fine);
     const Home home(server.url());
     const std::string started = home.base + "/started.txt";
-    write_file_str(home.user + "/hooks.json", R"({"hooks":{"SessionStart":[{"command":"echo x > ')" + proteus::native_path(started) + R"('"}]}})");
+    write_file_str(home.user + "/hooks.json", R"({"hooks":{"SessionStart":[{"timeoutMs":240000,"command":"echo x > ')" + proteus::native_path(started) + R"('"}]}})");
     const struct {
         Args args;
         std::string says;
@@ -2516,6 +2516,11 @@ TEST(options_are_checked_before_anything_starts) {
 
     // Files that are there, and names of tools that only a server can know
     write_file_str(home.ws + "/check.ts", "export default () => ({pass: true});\n");
+    for (const Args& options : {Args{"--print", "hi"}, Args{"--print", "hi"}, Args{"--print", "hi", "--verify-script", "check.ts"}}) {
+        const int64_t begin = proteus::unix_now_ms();
+        const Ran once = home.run(options);
+        std::fprintf(stderr, "  %zu options took %lld ms: %d %s\n", options.size(), static_cast<long long>(proteus::unix_now_ms() - begin), once.code, once.err.c_str());
+    }
     const Ran ran = home.run({"--print", "hi", "--verify-script", "check.ts", "--disable-tool", "mcp__files__write", "--disable-tool", "mcp:files:write", "--disable-tool", "mcp_read_resource"});
     CHECK_CASE(ran.code == 0 && access(started.c_str(), F_OK) == 0, std::to_string(ran.code) + " " + ran.err);
 }

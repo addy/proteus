@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -1130,7 +1131,16 @@ TEST(the_end_of_long_work_is_announced) {
         s.draw();
         EXPECT_TRUE(send(s, "Go."));
         ++replies;
+        const auto before = std::chrono::steady_clock::now();
         s.press(ctrl("x"));
+        if (!file_exists(opened)) {
+            const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - before).count();
+            std::string screen;
+            for (int y = 0; y < s.rows; ++y) screen += s.row(y) + "\n";
+            usleep(3000000);
+            std::fprintf(stderr, "  The editor took %lld ms. Folder there 3 s later: %d. Editor: %s\n%s\n", static_cast<long long>(took),
+                         file_exists(opened) ? 1 : 0, ctx.editor.c_str(), screen.c_str());
+        }
         EXPECT_TRUE(file_exists(opened));
         EXPECT_TRUE(wait_for(s, [&] { return s.shows("Ask Proteus"); }));
         EXPECT_EQ(told(s), "idle");

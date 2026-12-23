@@ -86,7 +86,7 @@ jobs:
     name: Smoke test and tests on Windows
     needs: [test, build]
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       # Both programs in one folder, because some tests use the proteus.com next to them.
@@ -97,7 +97,7 @@ jobs:
       # The user's temporary folder is on a slow drive. There, the tests take three times as long.
       - run: |
           "TEMP=$env:RUNNER_TEMP", "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-      - run: python tests/smoke.py build/proteus.com
+      - run: python tests/ci_check.py build/proteus-tests.com
       - run: python tests/run_tests.py build/proteus-tests.com
         if: ${{ !cancelled() }}
       - run: python tests/test_tooling.py
