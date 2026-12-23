@@ -710,7 +710,8 @@ std::string McpServer::ClientCall::why_ended() {
 ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
                                              const std::string& args_json,
                                              const std::string& parent_call_id,
-                                             ClientCall& request) {
+                                             ClientCall& request,
+                                             const std::function<bool()>& script_is_over) {
     int64_t t0 = unix_now_ms();
     const TurnScope::WhyOver why_over = [&request] { return request.why_ended(); };
     const TurnScope turn(&why_over);
@@ -761,7 +762,8 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
     const auto folder = [&] { return tool_call_folder(opts_.workspace_dir, name, effective_args); };
 
     const auto fire = [&](HookEvent ev, const std::string& payload) {
-        HookOutcome out = hooks_->fire(ev, payload, name, nullptr, opts_.workspace_dir);
+        // What a call has done is done, so PostToolUse hooks still see it.
+        HookOutcome out = hooks_->fire(ev, payload, name, ev == HookEvent::PreToolUse ? script_is_over : nullptr, opts_.workspace_dir);
         if (out.stop) {
             const std::lock_guard<std::mutex> lock(request.mu);
             if (request.ended.empty()) request.ended = why_turn_ended(out);
@@ -785,6 +787,8 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
             log_audit_entry(generate_id("tc"), "deny", denied);
             return denied;
         }
+        // The hook may have had no time for its decision.
+        if (script_is_over && script_is_over()) return not_started("The script is over.");
         // In the meantime, one of another call can have ended the script.
         if (const std::string why = why_over(); !why.empty()) return not_started(why);
     }
@@ -865,17 +869,21 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
 
         CodeModeOptions cm_opts;
         cm_opts.timeout_ms = timeout_ms;
+        cm_opts.should_cancel = script_is_over;
         cm_opts.why_turn_ended = why_over;
         cm_opts.why_no_files = [this](const std::string& tool) {
             return is_tool_exposed(tool) ? why_no_search(permissions_, opts_.workspace_dir, tool) : "This server doesn't offer `" + tool + "`.";
+        };
+        cm_opts.file_rules = [this](const std::string& tool) {
+            return permissions_ ? permissions_->file_rules(tool, opts_.workspace_dir, false, opts_.workspace_dir) : FileRules();
         };
         CodeModeEngine engine(
             store_, nullptr,
             [this, &request](const std::string& nested_tool,
                              const std::string& nested_args,
                              const std::string& parent_id,
-                             const std::function<bool()>& /*script_is_over*/) {
-                return dispatch_tool(nested_tool, nested_args, parent_id, request);
+                             const std::function<bool()>& its_script_is_over) {
+                return dispatch_tool(nested_tool, nested_args, parent_id, request, its_script_is_over);
             },
             opts_.workspace_dir);
         auto cm = engine.execute(code, session_id_, call_id, cm_opts);
@@ -897,7 +905,7 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
                 return denied;
             }
         }
-        ToolExecutionResult res = hooks_->execute_plugin_tool(name, effective_args);
+        ToolExecutionResult res = hooks_->execute_plugin_tool(name, effective_args, script_is_over);
         log_audit_entry(generate_id("tc"), decision_label, res);
         return apply_post_hook(std::move(res));
     }
@@ -943,6 +951,7 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
     rt.exclude_sensitive_files = true;
     rt.insecure_skip_verify = opts_.insecure_skip_verify;
     rt.has_tool = [this](std::string_view tool) { return is_tool_exposed(tool); };
+    rt.should_cancel = script_is_over;
 
     ToolExecutionResult res = execute_builtin_tool(rt, name, effective_args, parent_call_id);
     if (opts_.enable_feedback && !session_tag_.empty() &&
