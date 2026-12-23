@@ -18,7 +18,7 @@ struct JsMemory {
     const char* who_needs = "";
     size_t used = 0;
     JSRuntime* rt = nullptr;
-    int compilers = 0;             // while there are some, nothing is refused
+    int compilers = 0;             // while there are some, a block can always grow
     size_t gc_threshold = 0;       // what it was, while the garbage collector is off
     bool stopped_script = false;
 };
@@ -26,7 +26,9 @@ struct JsMemory {
 JsMemory& js_memory_of(JSRuntime* rt) { return *static_cast<JsMemory*>(JS_GetRuntimeOpaque(rt)); }
 
 bool js_memory_refuses(JsMemory& memory, size_t size, size_t old_size) {
-    if (size < kLargeJsBlock || memory.compilers > 0 || memory.used - old_size + size <= 2 * memory.max_bytes) return false;
+    if (size < kLargeJsBlock || memory.used - old_size + size <= 2 * memory.max_bytes) return false;
+    // The compiler can do without a new block. But if one couldn't grow, it would read past the end of it.
+    if (memory.compilers > 0 && size <= 2 * old_size) return false;
     // QuickJS now creates an error. That must not start the garbage collector, because an object may be half changed.
     if (memory.gc_threshold == 0) memory.gc_threshold = JS_GetGCThreshold(memory.rt);
     JS_SetGCThreshold(memory.rt, SIZE_MAX);

@@ -1314,7 +1314,10 @@ TEST(a_script_that_needs_too_much_memory_is_stopped) {
                              "let text = 'x';\nwhile (text.length < 5e8) { text += text; text.at(0); }",
                              "return new Array(5e7).fill(0).length;", "return [...Array(5e7).keys()].length;",
                              "return 'x'.repeat(5e8).length;", "return new Uint8Array(5e8).length;",
-                             "return JSON.parse('[' + '[],'.repeat(5e6) + '[]]').length;"}) {
+                             "return JSON.parse('[' + '[],'.repeat(5e6) + '[]]').length;",
+                             // Code that could compile more code
+                             "const all = [[] instanceof Function];\nfor (let i = 0; i < 3; i++) all.push(new Uint8Array(4e8));",
+                             "const n = eval('5e8');\nreturn new Uint8Array(n).length;", "const { constructor } = () => 1;\nreturn 'x'.repeat(5e8).length;"}) {
         const auto res = run_alone(code);
         CHECK_CASE(res.is_error && res.output.starts_with(std::string("Error: ") + kTooMuchMemory),
                    std::string(code) + " -> " + res.output);
@@ -1375,8 +1378,10 @@ TEST(plugins_that_need_too_much_memory_are_stopped) {
             return String(all.length);
           } });
           agent.registerTool({ name: 'write', description: '', inputSchema: {}, execute: (args) => String('x'.repeat(args.count).length) });
+          agent.registerTool({ name: 'check', description: '', inputSchema: {}, execute: () => String(agent instanceof Function) });
         })js", "greedy.js", proteus::Layer::Project);
     EXPECT_TRUE(loaded.ok());
+    EXPECT_EQ(hooks.execute_plugin_tool("check", "{}").output, std::string("false"));
     for (const char* tool : {"collect", "write"}) {
         const auto refused = hooks.execute_plugin_tool(tool, *tool == 'c' ? R"({"count":6000000})" : R"({"count":1000000000})");
         CHECK_CASE(refused.is_error && refused.output == "Plugin tool error: The plugins need more than 256 MiB of memory", refused.output);
