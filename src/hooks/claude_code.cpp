@@ -453,6 +453,10 @@ std::string matcher_mistake(const ShellHookSpec& hook, const std::set<std::strin
 
 bool is_hook_condition(const std::string& rule) { return claude_code::read_condition(rule).has_value(); }
 
+bool claude_code_matches(const ShellHookSpec& hook, const std::string& tool, const std::string& shell) {
+    return claude_code::match(hook.matcher, claude_code_tool_names(tool, shell), tool).has_value();
+}
+
 std::optional<std::string> claude_code_input(const ShellHookSpec& hook, const std::string& payload,
                                              const std::string& subject, const std::string& project) {
     using namespace claude_code;

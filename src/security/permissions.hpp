@@ -284,8 +284,9 @@ public:
     // may name one which a rule closes to `read`, always need the user, as such calls of the file tools do.
     bool hook_can_approve(const PermissionRequest& req, bool a_rule_asks) const;
 
-    // Whether any call of this tool can go ahead. If nobody can be asked, a rule or the mode has to allow it.
-    bool can_allow(const std::string& tool, std::optional<ApprovalMode> in_mode = std::nullopt) const;
+    // Whether any call of this tool can go ahead. If nobody can be asked, a rule or the mode has to allow it, or a hook of the
+    // user: see hook_can_approve().
+    bool can_allow(const std::string& tool, std::optional<ApprovalMode> in_mode = std::nullopt, bool hook_may_approve = false) const;
 
     // Pure rule evaluation (without prompting user): Deny > Allow > Ask.
     PermissionEffect evaluate(const PermissionRequest& req) const;

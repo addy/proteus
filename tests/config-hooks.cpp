@@ -1386,6 +1386,50 @@ TEST(hooks_of_the_user_can_approve_a_call) {
     CHECK_CASE(rig.perms.check({"mcp:a:b", "a/b", "", ""}, &yes).decision_label == "deny", "a locked rule asks");
 }
 
+// Nobody can be asked in serve-mcp, so it names what can work without that. A hook of the user can let a call through.
+TEST(serve_mcp_names_tools_that_a_hook_can_approve) {
+    using proteus::Layer;
+    using enum proteus::PermissionEffect;
+    const Args allows = {"--answer", "0", R"({"decision": "allow"})"};
+    struct Case { const char* what; std::optional<TestHook> hook; Layer layer; std::optional<proteus::PermissionRule> rule; bool named; };
+    for (const Case& c : {
+             Case{"no hook", {}, Layer::User, {}, false}, {"for every tool", TestHook{"PreToolUse", allows, false}, Layer::User, {}, true}, {"of a project", TestHook{"PreToolUse", allows, false}, Layer::Project, {}, false},
+             {"for this tool", TestHook{"PreToolUse", allows, false, "write"}, Layer::User, {}, true}, {"in Claude Code's format", TestHook{"PreToolUse", allows, true, "Edit|Write"}, Layer::User, {}, true},
+             {"Claude Code's name in our format", TestHook{"PreToolUse", allows, false, "Write"}, Layer::User, {}, true}, {"for another tool", TestHook{"PreToolUse", allows, true, "Read"}, Layer::User, {}, false},
+             {"after the call", TestHook{"PostToolUse", allows, false}, Layer::User, {}, false}, {"in the background", TestHook{"PreToolUse", allows, true, "", "\"async\": true"}, Layer::User, {}, false},
+             {"a deny rule", TestHook{"PreToolUse", allows, false}, Layer::User, proteus::PermissionRule{Deny, "write", "", "config"}, false}, {"an ask rule", TestHook{"PreToolUse", allows, false}, Layer::User, proteus::PermissionRule{Ask, "write", "", "config"}, false},
+         }) {
+        AgentRig rig("proteus_hook_names_tools", "");
+        rig.perms.set_yolo(false);
+        rig.perms.set_non_interactive(true);
+        if (c.rule) rig.perms.add_rule(*c.rule);
+        if (c.hook) add_hook(rig.hooks, *c.hook, c.layer);
+        proteus::McpServerOptions options;
+        options.workspace_dir = rig.ws;
+        options.enable_shell = true;
+        proteus::McpServer server(options, &rig.overlay, &rig.http, &rig.perms, &rig.store, &rig.hooks);
+        const auto ask = [&](const std::string& method, const std::string& params) { return server.handle_message_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method + "\",\"params\":" + params + "}"); };
+        const std::string list = ask("tools/list", "{}");
+        CHECK_CASE(has(list, "\"name\":\"write\"") == c.named && has(list, "\"name\":\"read\""), std::string(c.what) + ": " + list);
+        CHECK_CASE(!has(list, "\"name\":\"shell\""), std::string(c.what) + ": a shell needs --yolo");
+        // What it names works, and nothing else.
+        const std::string reply = ask("tools/call", R"({"name":"write","arguments":{"path":"a.txt","content":"x"}})");
+        CHECK_CASE(file_exists(rig.ws + "/a.txt") == c.named, std::string(c.what) + ": " + reply);
+    }
+    // A plugin can approve anything, also one that isn't loaded from a file of the project.
+    AgentRig rig("proteus_plugin_names_tools", "");
+    rig.perms.set_yolo(false);
+    rig.perms.set_non_interactive(true);
+    for (const auto& [layer, named] : {std::pair{Layer::Project, false}, {Layer::User, true}}) {
+        EXPECT_TRUE(rig.hooks.load_js_plugin_source("mine", "export default (agent) => agent.on('PreToolUse', () => ({decision: 'allow'}));", "mine.ts", layer).ok());
+        proteus::McpServerOptions options;
+        options.workspace_dir = rig.ws;
+        proteus::McpServer server(options, &rig.overlay, &rig.http, &rig.perms, &rig.store, &rig.hooks);
+        const std::string list = server.handle_message_json(R"({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})");
+        CHECK_CASE(has(list, "\"name\":\"write\"") == named, list);
+    }
+}
+
 // Two rules can be about one saved tool: "promoted:name" and "name". A locked one asks, whatever a hook, the other rule or the mode says.
 TEST(a_locked_rule_for_a_saved_tool_always_asks) {
     using enum proteus::PermissionEffect;

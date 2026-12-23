@@ -890,7 +890,7 @@ bool PermissionEngine::allows_at_once(const PermissionRequest& req) const {
 }
 
 // In the order of answer_of_rules().
-bool PermissionEngine::can_allow(const std::string& tool, std::optional<ApprovalMode> in_mode) const {
+bool PermissionEngine::can_allow(const std::string& tool, std::optional<ApprovalMode> in_mode, bool hook_may_approve) const {
     std::lock_guard<std::mutex> lock(mu_);
     const ApprovalMode mode = in_mode.value_or(mode_);
     const auto any = [&](const std::vector<PermissionRule>& rules, PermissionEffect effect, const auto& also) {
@@ -913,6 +913,7 @@ bool PermissionEngine::can_allow(const std::string& tool, std::optional<Approval
     if (any(locked_rules_, PermissionEffect::Allow, some_calls) || any(rules_, PermissionEffect::Allow, not_by_default)) return true;
     if (std::any_of(approvals_.begin(), approvals_.end(), [&](const ApprovalRule& r) { return r.tool == tool; })) return true;
     if (any(rules_, PermissionEffect::Ask, every_call)) return false;
+    if (hook_may_approve) return true;
     if (any(rules_, PermissionEffect::Allow, some_calls)) return true;
     return tool == "read" || tool == "glob" || tool == "grep" ||
            (mode == ApprovalMode::Auto && (tool == "shell" || perm_detail::runs_script(tool)));

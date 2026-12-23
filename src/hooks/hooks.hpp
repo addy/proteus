@@ -228,6 +228,10 @@ public:
                      const std::function<bool()>& should_cancel = nullptr,
                      const std::string& workspace_dir = "");
 
+    // Whether a hook of the user sees calls of this tool before they run, so that it could approve one. `shell` as in
+    // claude_code_tool_names().
+    bool may_approve(const std::string& tool, const std::string& shell) const;
+
     // Custom tools registered by JS plugins via agent.registerTool(...)
     std::vector<ToolSpec> plugin_tool_specs() const;
     bool has_plugin_tool(const std::string& name) const;
