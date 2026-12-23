@@ -1358,6 +1358,7 @@ TEST(scripts_have_what_browsers_and_node_have) {
          "  d.decode(new Uint8Array([...mark, 98])), d.decode(new Uint8Array([...mark, 99]))].map((text) => text.length).join();", "0,1,2,1"},
         {"const d = new TextDecoder(), part = new Uint8Array([97, 0xe2, 0x82]);\nreturn [d.decode(part, { stream: true }), /^[^a-z]+$/.test(d.decode()), d.decode(new Uint8Array([98]))].join();", "a,true,b"},
         {"const d = new TextDecoder();\nreturn [[0xe2, 65], [0xff], [0x82, 0x82, 0x82, 0x82]].map((part) => d.decode(new Uint8Array(part), { stream: true }).replace(/[^A-Z]+/g, '?')).join();", "?A,?,?"},
+        {"const d = new TextDecoder(), part = new Uint8Array(8e6).fill(97);\nd.decode(new Uint8Array([0xc3]), { stream: true });\npart[0] = 0xbc;\nconst text = d.decode(part);\nreturn text.length + text.slice(0, 2);", "8000000\xc3\xbc" "a"},
         {"const d = new TextDecoder('utf-8', { fatal: true });\nd.decode(new Uint8Array([0xe2]), { stream: true });\ntry { d.decode(); } catch (e) { return e.name + d.decode(new Uint8Array([97])); }", "TypeErrora"},
         {"const bytes = Uint8Array.from(atob('Z3LDvMOfZSDwn5iA'), (c) => c.charCodeAt(0));\nreturn new TextDecoder().decode(bytes);", "gr\xc3\xbc\xc3\x9f" "e \xf0\x9f\x98\x80"},
         {"const bytes = new Uint8Array([0xef, 0xbb, 0xbf, 65, 0xff, 66]);\nreturn new TextDecoder('UTF-8').decode(bytes.buffer) + new TextDecoder().decode(bytes.subarray(3, 4));", "A\xef\xbf\xbd" "BA"},
