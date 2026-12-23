@@ -212,7 +212,7 @@ The input is a JSON object. A program reads it from `stdin`, and a plugin's hand
 
 `tool` is a name such as `shell`, `read` or `mcp:github:create_issue`. The arguments always have the names from the description of the tool. So a hook finds the file in `input.path`, even if the model has written `file_path`. The `output` is what the caller gets: when a script calls an MCP tool, [the data](#what-a-server-returns) as JSON, if there is some.
 
-The answer is a JSON object on `stdout`, or what the handler returns. A hook that has nothing to say needs no answer.
+The answer is a JSON object on `stdout`, or what the handler returns. Other text can come before the object if it starts on a line of its own, but nothing can come after it. A hook that has nothing to say needs no answer. An empty `"decision"` is the same as none.
 
 | Field | What it does |
 |---|---|
@@ -228,7 +228,7 @@ The answer is a JSON object on `stdout`, or what the handler returns. A hook tha
 
 - **`ask`** opens the normal approval dialog, with the hook's reason and the real call in it. That one answer also settles the call's own permission check. Deny rules still come first, `yolo` mode answers yes, and without a terminal the call is refused. The answer can't be saved, because the hook asks every time.
 - **`allow`** skips the question about this call, but only if the hook is your own: from your folder, from `--hooks-config`, or packed into the program. A project's hook can't approve anything. `deny` rules still refuse, and `ask` rules and secret files still ask. If another hook changes the call later, the approval no longer counts. `tool_audit` shows such a call as `allow_hook`.
-- **Plain text** that a program prints at `SessionStart`, `PrePrompt` or `PreCompact` is for the model, too, up to 10,000 bytes.
+- **Plain text** that a program prints at `SessionStart`, `PrePrompt` or `PreCompact` is for the model, too, up to 10,000 bytes. A hook with `"failClosed"` has to answer in JSON, except at `SessionStart`.
 
 ### 1. In-Process JS/TS Plugins (`hooks/*.ts`, `hooks/*.js`)
 
@@ -337,7 +337,7 @@ An entry with a list of `"hooks"` is in Claude Code's format, and one file can h
 - **Missing events:** all that aren't in the table, such as `Notification` and `PermissionRequest`. Proteus names those that your file has when it starts.
 - **Other types:** only hooks with `"type": "command"` run. Proteus reports the others. With `"onFailure": "block"`, they refuse everything that they would be asked about.
 - **Order:** the hooks of an event run one after the other and not at the same time, so each one gets what the ones before it have changed.
-- **Rewritten calls:** if Proteus can't read an `updatedInput`, for example because of other text in front of the JSON, it refuses the call. It never runs the original then.
+- **Rewritten calls:** if Proteus can't read an `updatedInput`, for example because of a mistake in the JSON, it refuses the call. It never runs the original then.
 - **Approvals:** `allow` counts only in [your own hooks](#what-hooks-get-and-answer), and `defer` is the same as `ask`.
 - **Limits:** `Stop` hooks can make the model go on twice per turn. `SessionEnd` hooks have 10 seconds, unless `"timeout"` says something else.
 - **Exit code `2` at `SubagentStart`** refuses the subagent.
@@ -354,8 +354,8 @@ Proteus reports a hook that doesn't work once per session: on stderr, as a `warn
 
 - **Failures of a hook in `hooks.json`:** it can't start, ends with another exit code than `0` and `2`, takes longer than `"timeoutMs"` (or `"timeout"` in Claude Code's format), or gives an answer that Proteus can't read. If that is the time limit of all your hooks on Windows, PowerShell may take that long to start. Then set a higher `"timeoutMs"`, or start the program without a shell.
 - **Failures of a plugin's handler:** it throws an error, takes longer than 10 seconds, waits for something that never happens, or gives an answer that Proteus can't read.
-- **What follows:** Proteus goes on without that hook, and all others still run. Only a plugin that fails at `PreToolUse` refuses the call, and the message says that this isn't a decision of the plugin. That is different from `hooks.json`, where a hook runs in a process of its own: your plugins share their memory, so one that guards something can fail because of another one. `{ failClosed: false }` in its `agent.on` switches this off. What it has answered before it failed counts, except for an `allow`. If the answer may be a refusal or a changed call, but can't be read, Proteus refuses the call.
-- **Strict hooks:** every failure refuses what the hook was asked about. Use this for hooks that guard something. In `hooks.json`, it is `"failClosed": true`, and then an answer that is neither empty nor JSON is a failure, too. In Claude Code's format, it is `"onFailure": "block"`. In a plugin, it is an option of `agent.on`. At `PreToolUse`, a plugin is strict unless it says `false`:
+- **What follows:** Proteus goes on without that hook, and all others still run. Only a plugin that fails at `PreToolUse` refuses the call, and the message says that this isn't a decision of the plugin. That is different from `hooks.json`, where a hook runs in a process of its own: your plugins share their memory, so one that guards something can fail because of another one. `{ failClosed: false }` in its `agent.on` switches this off. What it has answered before it failed counts, except for an `allow`. If the answer may be a refusal or a change, but can't be read, Proteus refuses what the hook was asked about. That goes for JSON with a mistake in it, for JSON with text around it on the same line, and for a `"decision"` that Proteus doesn't know.
+- **Strict hooks:** every failure refuses what the hook was asked about. Use this for hooks that guard something. In `hooks.json`, it is `"failClosed": true`, and then an answer that is neither empty nor a JSON object is a failure, too. In Claude Code's format, it is `"onFailure": "block"`. In a plugin, it is an option of `agent.on`. At `PreToolUse`, a plugin is strict unless it says `false`:
 
   ```ts
   agent.on("PrePrompt", checkPrompt, { failClosed: true });

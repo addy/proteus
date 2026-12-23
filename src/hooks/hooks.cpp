@@ -246,13 +246,77 @@ std::optional<std::string> hook_value(yyjson_val* value) {
     return out;
 }
 
+// The beginning of what a program has printed, in one line.
+std::string hook_words(std::string_view printed, size_t most = 300) {
+    std::string out;
+    for (const char c : printed) {
+        if (!std::isspace(static_cast<unsigned char>(c))) out.push_back(c);
+        else if (!out.empty() && out.back() != ' ') out.push_back(' ');
+    }
+    out = trim(out);
+    if (out.size() > most) out = out.substr(0, utf8_complete_length(std::string_view(out).substr(0, most))) + "…";
+    return printable_line(out);
+}
+
+// Whether a text names a decision or a change as an answer does, like {"decision": ...}. The text may not be valid JSON.
+bool hook_names_an_answer(std::string_view text) {
+    static const std::set<std::string_view> kFields{"decision", "permissionDecision", "updatedInput", "updatedOutput", "updatedToolOutput", "updatedMCPToolOutput"};
+    constexpr const char *kBlanks = " \t\r\n", *kLetters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    bool in_braces = false;
+    for (size_t at = text.find_first_of("{},"); at != std::string_view::npos; at = text.find_first_of("{},", at + 1)) {
+        if (text[at] != ',') in_braces = text[at] == '{';
+        size_t name = text.find_first_not_of(kBlanks, at + 1);
+        if (name == std::string_view::npos) break;
+        const char quote = text[name];
+        const bool quoted = quote == '"' || quote == '\'';
+        if (text[at] == '}' || (!quoted && !in_braces)) continue;  // a comma in a sentence
+        name += quoted ? 1 : 0;
+        const size_t end = std::min(text.find_first_not_of(kLetters, name), text.size());
+        if (!kFields.contains(text.substr(name, end - name)) || (quoted && (end == text.size() || text[end] != quote))) continue;
+        const size_t colon = text.find_first_not_of(kBlanks, end + (quoted ? 1 : 0));
+        if (colon != std::string_view::npos && text[colon] == ':') return true;
+    }
+    return false;
+}
+
+// Finds the answer in what a hook has printed. Other text can come before it, such as the messages of a program that the hook
+// has called, if the answer starts on a line of its own. Empty if there is none.
+std::string_view hook_answer_in(HookEvent ev, std::string_view printed) {
+    static const std::set<std::string_view> kFields{"decision", "permissionDecision", "hookSpecificOutput", "updatedInput", "updatedOutput", "updatedToolOutput",
+                                                    "updatedMCPToolOutput", "extraContext", "additionalContext", "continue", "systemMessage"};
+    if (!printed.ends_with('}')) return {};
+    size_t end = printed.size();
+    for (int lines = 0; end != std::string_view::npos && lines < 200; ++lines) {
+        const size_t newline = end == 0 ? std::string_view::npos : printed.rfind('\n', end - 1);
+        const size_t start = printed.find_first_not_of(" \t\r", newline == std::string_view::npos ? 0 : newline + 1);
+        end = newline;
+        if (printed[start] != '{') continue;
+        const std::string_view rest = printed.substr(start);
+        yyjson_doc* json = yyjson_read(rest.data(), rest.size(), 0);
+        yyjson_val* const answer = yyjson_doc_get_root(json);
+        // Without other text, any object is an answer.
+        bool is_answer = json && start == 0;
+        size_t i = 0, n = 0;
+        yyjson_val* name = nullptr;
+        yyjson_val* value = nullptr;
+        yyjson_obj_foreach(answer, i, n, name, value) {
+            const std::string_view field = yyjson_get_str(name);
+            is_answer |= kFields.contains(field) || (field == "action" && ev == HookEvent::McpElicitation);
+        }
+        const bool whole = json != nullptr;
+        yyjson_doc_free(json);
+        if (whole) return is_answer ? rest : std::string_view{};
+    }
+    return {};
+}
+
 // Reads what a hook has answered in JSON.
 void hook_read_answer(HookEvent ev, const std::string& json, HookRun& run) {
     const JsonFile answer("its output", json);
     if (!answer.root()) {
         run.failure = "didn't answer in valid JSON (" + answer.problem() + ")";
         // Most of such texts say nothing. But one that has refused or changed something must not be lost.
-        for (const char* word : {"ecision\"", "\"updated"}) run.unreadable |= json.find(word) != std::string::npos;
+        run.unreadable = hook_names_an_answer(json);
         return;
     }
     const auto unclear = [&](const std::string& what) {
@@ -261,26 +325,32 @@ void hook_read_answer(HookEvent ev, const std::string& json, HookRun& run) {
     };
     yyjson_val* const specific = yyjson_obj_get(answer.root(), "hookSpecificOutput");
     // Each field can be in either place.
-    const auto find = [&](std::initializer_list<const char*> names) -> yyjson_val* {
+    const auto find = [&](std::initializer_list<const char*> names, bool or_empty = true) -> yyjson_val* {
         for (const char* name : names) {
             for (yyjson_val* object : {answer.root(), specific}) {
                 yyjson_val* value = yyjson_obj_get(object, name);
-                if (value && !yyjson_is_null(value)) return value;
+                if (value && !yyjson_is_null(value) && (or_empty || !yyjson_equals_str(value, ""))) return value;
             }
         }
         return nullptr;
     };
+    // For a word that isn't one of those that count
+    const auto other = [](const std::string& what, yyjson_val* word) {
+        const bool named = yyjson_is_str(word);
+        return "answered with " + (named ? "the " + what + " \"" + hook_words(yyjson_get_str(word), 40) + "\", which" : "a" + std::string(what == "action" ? "n " : " ") + what + " that") + " isn't ";
+    };
     HookOutcome& out = run.outcome;
     run.message = hook_value(find({"systemMessage"})).value_or("");
     if (yyjson_is_false(find({"continue"}))) out.stop = hook_value(find({"stopReason"})).value_or("");
-    if (yyjson_val* decision = find({"decision", "permissionDecision"})) {
+    // Some scripts always print the field, and leave it empty when all is well.
+    if (yyjson_val* decision = find({"decision", "permissionDecision"}, false)) {
         // The last three are from Claude Code. "defer" leaves the decision to somebody else.
         static const Choices kDecisions{{"allow", "ask", "deny"}, {{"approve", "allow"}, {"block", "deny"}, {"defer", "ask"}}};
         const std::string word = yyjson_is_str(decision) ? kDecisions.find(yyjson_get_str(decision)) : "";
         if (word == "allow") out.action = HookAction::Allow;
         else if (word == "ask") out.action = HookAction::Ask;
         else if (word == "deny") out.action = HookAction::Deny;
-        else unclear("answered with a decision that isn't " + list_words(kDecisions.words));
+        else unclear(other("decision", decision) + list_words(kDecisions.words));
         if (word != "allow") out.reason = hook_value(find({"reason", "permissionDecisionReason"})).value_or("");
     }
     out.updated_input = hook_value(find({"updatedInput"}));
@@ -298,7 +368,7 @@ void hook_read_answer(HookEvent ev, const std::string& json, HookRun& run) {
         } else if (word == "decline" || word == "cancel") {
             out.action = HookAction::Deny;
         } else {
-            unclear("answered with an action that isn't accept, decline or cancel");
+            unclear(other("action", action) + "accept, decline or cancel");
         }
     }
     out.updated_output = hook_value(find({"updatedOutput"}));
@@ -383,19 +453,6 @@ std::string hook_errors_without_source(std::string_view errors) {
 
 // "10 s" or "1500 ms"
 std::string hook_limit_text(int ms) { return ms % 1000 ? std::to_string(ms) + " ms" : duration_text(ms); }
-
-// The beginning of what a program has printed, in one line.
-std::string hook_words(std::string_view printed) {
-    std::string out;
-    for (const char c : printed) {
-        if (!std::isspace(static_cast<unsigned char>(c))) out.push_back(c);
-        else if (!out.empty() && out.back() != ' ') out.push_back(' ');
-    }
-    out = trim(out);
-    constexpr size_t kMost = 300;
-    if (out.size() > kMost) out = out.substr(0, utf8_complete_length(std::string_view(out).substr(0, kMost))) + "…";
-    return printable_line(out);
-}
 
 bool hooks_is_windows_host() {
 #ifdef __COSMOPOLITAN__
@@ -1274,12 +1331,10 @@ ResolvedShell hook_shell_of_claude_code(const std::string& wanted, const std::st
     return resolve_shell_spec(newer || !windows ? "pwsh" : "powershell", windows);
 }
 
-// Whether there is an answer behind other text, such as the messages of a program that the hook has called.
-bool hook_answer_is_hidden(std::string_view printed) {
-    const size_t at = printed.find("\n{");
-    if (at == std::string_view::npos) return false;
-    printed.remove_prefix(at);
-    return printed.find("ecision\"") != std::string_view::npos || printed.find("\"updated") != std::string_view::npos;
+bool hook_is_json(std::string_view printed) {
+    yyjson_doc* json = yyjson_read(printed.data(), printed.size(), 0);
+    yyjson_doc_free(json);
+    return json != nullptr;
 }
 
 // The text of a hook that the model gets to read.
@@ -1500,7 +1555,7 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     }
     cleanup_script();
-    const std::string answer = trim(json_file_text(clean_json_text(std::move(stdout_buf))));
+    const std::string printed = trim(json_file_text(clean_json_text(std::move(stdout_buf))));
     const std::string errors = trim(to_valid_utf8(without_exit_code_script(stderr_buf)));
     const int exit_code = decode_wait_status(status);
 
@@ -1513,20 +1568,22 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
     HookRun run{.other_shell = other_shell};
     const HookEvent ev = spec.event;
     const bool about_tools = ev == HookEvent::PreToolUse || ev == HookEvent::PostToolUse;
-    if (answer.starts_with('{')) {
-        hook_read_answer(ev, answer, run);
-    } else if (about_tools && hook_answer_is_hidden(answer)) {
-        run.failure = "printed other text before its answer in JSON: " + hook_words(answer);
+    const std::string answer(hook_answer_in(ev, printed));
+    const char* const no_object = "answered with JSON that isn't an object, from { to }";
+    if (!answer.empty() || printed.starts_with('{')) {
+        hook_read_answer(ev, answer.empty() ? printed : answer, run);
+    } else if (hook_can_refuse(ev) && hook_names_an_answer(printed)) {
+        run.failure = "printed an answer in JSON that can't be read, because of the text around it";
         run.unreadable = true;
+    } else if (spec.fail_closed && !spec.claude_code && hook_can_refuse(ev) && !printed.empty()) {
+        run.failure = hook_is_json(printed) ? no_object : "didn't answer in JSON: " + hook_words(printed);
     } else if (ev == HookEvent::PrePrompt || ev == HookEvent::SessionStart || ev == HookEvent::PreCompact) {
-        if (exit_code == 0 && !timed_out) run.outcome.extra_context = hook_context(answer);
-    } else if (spec.fail_closed && !spec.claude_code && !answer.empty()) {
-        yyjson_doc* json = yyjson_read(answer.data(), answer.size(), 0);
-        if (!json) run.failure = "didn't answer in JSON: " + hook_words(answer);
-        yyjson_doc_free(json);
+        if (exit_code == 0 && !timed_out) run.outcome.extra_context = hook_context(printed);
+    } else if (about_tools && (printed.starts_with('"') || printed.starts_with('[')) && hook_is_json(printed)) {
+        run.failure = no_object;
     }
     // Python and others also end with 2 if there is no such script. The model would have to go on because of that.
-    const bool no_script = ev == HookEvent::TurnEnd && answer.empty() && (errors.find("No such file") != std::string::npos || errors.find("can't open") != std::string::npos);
+    const bool no_script = ev == HookEvent::TurnEnd && printed.empty() && (errors.find("No such file") != std::string::npos || errors.find("can't open") != std::string::npos);
     // Exit code 2 refuses, also if something that the hook has started keeps its output open until the time is up.
     if (exit_code == 2 && (wrapper_reaped_before_timeout || !timed_out) && hook_can_refuse(ev) && !no_script) {
         const std::string reason = run.outcome.action == HookAction::Deny ? run.outcome.reason : "";
