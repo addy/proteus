@@ -661,7 +661,7 @@ bool McpServer::is_tool_exposed(std::string_view name) const {
 // Nobody can be asked here, and a shell needs more than a rule: see dispatch_tool().
 bool McpServer::can_work(const std::string& name) const {
     if (mcpsrv::mcpsrv_is_shell_tool(name) && !(permissions_ && permissions_->yolo())) return false;
-    return !permissions_ || permissions_->can_allow(name);
+    return !permissions_ || permissions_->can_allow(name, std::nullopt, hooks_ && hooks_->may_approve(name, resolve_shell_spec(opts_.shell).kind));
 }
 
 bool McpServer::may_show(Layer layer, const std::string& path) const {

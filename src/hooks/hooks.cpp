@@ -1764,6 +1764,20 @@ struct HookSituation {
 
 }  // namespace
 
+bool HookEngine::may_approve(const std::string& tool, const std::string& shell) const {
+    std::vector<std::string> names = claude_code_tool_names(tool, shell);
+    names.push_back(tool);
+    const std::lock_guard<std::mutex> lk(registered_.mu);
+    return std::any_of(registered_.handlers.begin(), registered_.handlers.end(), [](const PluginHandler& handler) {
+               return handler.event.event == HookEvent::PreToolUse && !handler.of_project;
+           }) ||
+           std::any_of(registered_.shell_hooks.begin(), registered_.shell_hooks.end(), [&](const ShellHookSpec& hook) {
+               if (hook.event != HookEvent::PreToolUse || hook.layer == Layer::Project || hook.in_background || !hook.problem.empty()) return false;
+               if (hook.claude_code) return claude_code_matches(hook, tool, shell);
+               return std::any_of(names.begin(), names.end(), [&](const std::string& name) { return matcher_matches(hook.matcher, name); });
+           });
+}
+
 HookOutcome HookEngine::fire(HookEvent ev,
                              const std::string& payload_json,
                              const std::string& match_subject,

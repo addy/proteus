@@ -25,6 +25,10 @@ std::string matcher_mistake(const ShellHookSpec& hook, const std::set<std::strin
 // Whether Proteus can read the rule in "if", such as "Bash(git push *)".
 bool is_hook_condition(const std::string& rule);
 
+// Whether the "matcher" of a hook for tools covers a tool. Its "if" can still leave out some calls. The names are those of
+// claude_code_tool_names().
+bool claude_code_matches(const ShellHookSpec& hook, const std::string& tool, const std::string& shell);
+
 // The input of such a hook. Nothing if its "matcher" or its "if" leaves this event out. `payload` and `subject` are what
 // HookEngine::fire() gets, and `project` is the folder where the session has started.
 std::optional<std::string> claude_code_input(const ShellHookSpec& hook, const std::string& payload,
