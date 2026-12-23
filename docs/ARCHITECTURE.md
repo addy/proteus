@@ -1,6 +1,6 @@
 # Proteus Architecture
 
-> **Proteus** (`proteus.com`, v0.9.0) is a zero-dependency, fat **Actually Portable Executable** (`x86_64` + `aarch64` across Linux, macOS, Windows, FreeBSD, OpenBSD, and NetBSD) built with **C++20** and Cosmopolitan Libc (`cosmoc++`).
+> **Proteus** (`proteus.com`, v0.10.0) is a zero-dependency, fat **Actually Portable Executable** (`x86_64` + `aarch64` across Linux, macOS, Windows, FreeBSD, OpenBSD, and NetBSD) built with **C++20** and Cosmopolitan Libc (`cosmoc++`).
 
 ---
 
@@ -271,20 +271,20 @@ Claude signs its thinking together with everything before it, and refuses a requ
 
 ### Measured Startup & Memory
 
-Medians for `proteus.com` v0.9.0. A range means that two series of runs differed.
+Medians for `proteus.com` v0.10.0. A range means that two series of runs differed.
 
 | | Windows 11 | Linux (WSL2) |
 | :--- | ---: | ---: |
-| `--version` | 10–11 ms | 1 ms |
-| `--info` | 20–21 ms | 3–4 ms |
-| `--print` with one tool call, against a local mock model | 66 ms | 33 ms |
-| Memory of an idle `serve-mcp` | 10 MB | 3.5 MB |
-| Memory of an idle TUI | 10 MB | 4 MB |
+| `--version` | 9–14 ms | 1 ms |
+| `--info` | 18–25 ms | 3–4 ms |
+| `--print` with one tool call, against a local mock model | 63–69 ms | 32 ms |
+| Memory of an idle `serve-mcp` | 10 MB | 4 MB |
+| Memory of an idle TUI | 10–11 MB | 4 MB |
 | CPU use of an idle TUI | 0.1% of one core | 0% |
 
 ### Measured Fat-Binary Footprint
 
-`build/proteus.com`: **7.38 MiB / 7.74 MB**. `make release-host` builds a file for one architecture: 3.8 MB for `x86_64`, 3.5 MB for `aarch64`.
+`build/proteus.com`: **7.38 MiB / 7.74 MB**. `make release-host` builds a file for one architecture: 4.1 MB for `x86_64`, 3.8 MB for `aarch64`.
 
 What is in the fat file, measured from the linker's map:
 
