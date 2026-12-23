@@ -1610,6 +1610,49 @@ TEST(hooks_can_end_a_turn) {
     }
 }
 
+// What the tool has done is done, but nobody has checked its output.
+TEST(output_is_withheld_when_a_strict_hook_fails) {
+    const std::string withheld = "The output of this call is withheld.";
+    for (const auto& [answer, says] : {std::pair{"", ": This PostToolUse hook "}, {R"({"decision": "deny", "reason": "It has a key in it."})", "A hook objects to this: It has a key in it."},
+                                       {R"({"updatedOutput": "Not much."})", "A hook objects to this: "}, {R"({"decision": "allow"})", "A hook objects to this: "}}) {
+        for (const char* code : {"1", "never"}) {
+            for (const bool strict : {true, false}) {
+                AgentRig rig("proteus_withheld", "");
+                write_file_str(rig.ws + "/a.txt", "the secret\n");
+                const std::string more = std::string("\"timeoutMs\": 1500") + (strict ? ", \"failClosed\": true" : "");
+                add_hooks(rig.hooks, R"({"hooks": {"PostToolUse": [)" + own_hook({"--answer", code, answer}, more) + "]}}");
+                const std::string output = rig.agent()->dispatch_tool_governed("read", R"({"path":"a.txt"})").output, what = std::string(answer) + ", " + code + (strict ? ", strict: " : ": ") + output;
+                CHECK_CASE(has(output, withheld) == strict, what);
+                CHECK_CASE(!strict || (has(output, says) && !has(output, "the secret") && !has(output, "Not much.")), what);
+            }
+        }
+    }
+}
+
+// A hook that fails refuses the call for want of an answer. The others may have more to do than that.
+TEST(a_hook_that_fails_doesnt_stop_the_others) {
+    using enum proteus::HookAction;
+    const std::string log = make_temp_dir("proteus_hooks_go_on") + "/log.txt";
+    const std::string strict = own_hook({"--end-with", "3", "broken"}, "\"failClosed\": true"), logs = own_hook({"--answer", "0", "", log}), agrees = own_hook({"--answer", "0", R"({"decision": "allow"})", log});
+    const std::string throws = "export default (agent) => { agent.on('PreToolUse', () => { throw 'broken'; }); agent.on('PreToolUse', () => { agent.setStatusSlot('second', 'ran'); }); };";
+    const std::string refuses = "export default (agent) => { agent.on('PreToolUse', () => ({decision: 'deny', reason: 'No.'})); agent.on('PreToolUse', () => { agent.setStatusSlot('second', 'ran'); }); };";
+    struct Case { const char* what; Args entries; std::string plugin; const char* reason; size_t logged; bool second; };
+    for (const Case& c : {
+             Case{"a hook of hooks.json", {strict, logs, agrees}, "", "ended with exit code 3", 2, false}, {"a plugin", {logs, agrees}, throws, "Its PreToolUse handler failed", 2, true},
+             {"both", {strict, logs}, throws, "Its PreToolUse handler failed", 1, true},
+             // A decision settles the matter.
+             {"a refusal", {logs}, refuses, "No.", 0, false}, {"a refusal of a hook", {own_hook({"--answer", "0", R"({"decision": "deny", "reason": "No."})"}), logs}, "", "No.", 0, false},
+         }) {
+        (void)unlink(log.c_str());
+        Hooks hooks(c.entries, c.plugin);
+        const auto r = hooks.fire();
+        const std::string what = std::string(c.what) + ": " + r.reason;
+        CHECK_CASE(r.action == Deny && has(r.reason, c.reason), what);
+        CHECK_CASE(lines_of(log).size() == c.logged, what + ", " + std::to_string(lines_of(log).size()) + " others have run");
+        CHECK_CASE(hooks.engine.status_slots().contains("second") == c.second, what + ", the second handler");
+    }
+}
+
 // From then on, no call starts, not in a script either. Those that already run come to their end.
 TEST(nothing_starts_after_a_hook_has_ended_the_turn) {
     const bool windows = proteus::process_is_windows_host();
