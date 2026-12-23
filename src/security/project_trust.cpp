@@ -7,6 +7,7 @@
 #include "js/promoted_tools.hpp"
 #include "llm/provider.hpp"
 #include "llm/provider_auth.hpp"
+#include "llm/retry.hpp"
 #include "mcp/mcp_client.hpp"
 #include "net/http_client.hpp"
 #include "security/permissions.hpp"
@@ -593,7 +594,9 @@ private:
             if (!hooks.ok()) add(kTrustRuns, "Proteus won't start: " + hooks.error->message);
             for (const auto& h : hooks.value.value_or(HooksFile{}).hooks) {
                 add(kTrustRuns, "On " + h.event_name +
-                                    (h.matcher.empty() ? "" : " (" + h.matcher + ")") + ": " +
+                                    (h.matcher.empty() ? "" : " (" + h.matcher + ")") +
+                                    (h.in_background ? ", in the background" : "") +
+                                    (h.says_timeout ? ", for at most " + duration_text(h.timeout_ms) : "") + ": " +
                                     trust_command_line(h.command, h.args));
             }
         }

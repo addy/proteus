@@ -90,13 +90,15 @@ struct ShellHookSpec {
     HookExecMode exec_mode = HookExecMode::Auto;
     int timeout_ms = 10000;
     bool fail_closed = false;
-    // It has Claude Code's format, so it runs by the rules of claude_code.hpp. The next four are only for these.
+    // It has Claude Code's format, so it runs by the rules of claude_code.hpp. The next five are only for these.
     bool claude_code = false;
     std::string condition;          // "if": "Bash(git push *)"
     std::string shell;              // "bash" or "powershell"
     bool in_background = false;     // "async"
     bool may_fail = false;          // "onFailure": "continue"
+    bool says_timeout = false;      // timeout_ms isn't the default
     Layer layer = Layer::Project;
+    std::string file;     // the hooks.json that it comes from
     std::string place;    // for messages: "/home/me/.proteus/hooks.json, line 5, column 7"
     std::string problem;  // why it can't run, if it can't. With fail_closed, it is here to refuse everything
 };

@@ -1058,6 +1058,7 @@ void hooks_read_entry(const JsonFile& file, yyjson_val* entry, const std::string
         other_type = type != "command";
         if (other_type) cant_run("Proteus only has hooks with the \"type\" \"command\"");
         const auto seconds = from.number("timeout", 1, INT32_MAX / 1000);
+        spec.says_timeout = seconds.has_value();
         spec.timeout_ms = seconds ? static_cast<int>(*seconds) * 1000 : spec.event == HookEvent::SessionEnd ? 10000 : spec.event == HookEvent::PrePrompt ? 30000 : 600000;
         bool wakes = false;
         from.flag("async", spec.in_background);
@@ -1146,6 +1147,7 @@ Result<HooksFile> parse_hooks_json(const std::string& json, const std::string& p
             spec.moment = meaning.moment;
             spec.event_name = event;
             spec.layer = layer;
+            spec.file = path;
             (group ? hooks_read_group : hooks_read_entry)(file, entry, which, std::move(spec), out);
         }
     };
@@ -1702,15 +1704,20 @@ HookOutcome HookEngine::fire(HookEvent ev,
     }
 
     // 2. Run matching external shell JSON hooks
-    std::set<std::string> done;  // Claude Code runs the same command only once for an event
+    // Like Claude Code, Proteus runs a hook only once for an event if several matchers of a file have it. A copy with other
+    // settings, or from another file, is a hook of its own, because it could be there to replace one that guards something.
+    std::set<std::vector<std::string>> done;
     for (const auto& spec : matching) {
         std::string input;
         if (spec.claude_code) {
             auto theirs = claude_code_input(spec, cur_payload, match_subject, project_dir_);
-            std::string command = spec.shell + "\n" + spec.command;
-            for (const std::string& arg : spec.args) command += "\n" + arg;
-            if (!theirs || !done.insert(command).second) continue;
+            if (!theirs) continue;
             input = std::move(*theirs);
+            // With the input, because a hook that has run before a change has not seen it.
+            std::vector<std::string> all{std::to_string(static_cast<int>(spec.layer)), spec.file, spec.shell, spec.problem, std::to_string(spec.timeout_ms),
+                                         std::string{spec.in_background ? '1' : '0', spec.fail_closed ? '1' : '0', spec.may_fail ? '1' : '0'}, input, spec.command};
+            all.insert(all.end(), spec.args.begin(), spec.args.end());
+            if (!done.insert(std::move(all)).second) continue;
         } else {
             input = add_hook_facts(cur_payload, {{"hook_event_name", spec.event_name}});
         }
