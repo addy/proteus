@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -1835,6 +1836,77 @@ TEST(sources_follow_the_values) {
     cfg = load("{}", R"({"providers": {"copilot": {"enterprise_domain": "mine.example"}}})", R"({"providers": {"copilot": {"enterprise_domain": "other.example"}}})");
     CHECK_CASE(cfg.providers.at("copilot").enterprise_domain == "mine.example", cfg.providers.at("copilot").enterprise_domain);
     CHECK_CASE((cfg.providers.at("copilot").from == proteus::SettingSources{{"enterprise_domain", source(user)}}), "copilot");
+}
+
+// --- What the trust question counts ---
+
+TEST(links_to_files_lead_to_skills_too) {
+    if (skip_on_windows("needs symbolic links")) return;
+    using Names = std::set<std::string>;
+    const std::string base = make_temp_dir("proteus_file_links");
+    const Names lint = {"skills/lint/SKILL.md", "skills/lint/hooks.json", "skills/lint/hooks/check.sh", "skills/lint/lib.sh", "skills/lint/run.sh"};
+    const Names deploy = {"skills/deploy/run.sh"};
+    struct Case {
+        std::string what, command, link, target;
+        std::vector<Names> more;  // that count besides hooks.json
+    };
+    const std::string hook = "sh .proteus/hooks/check.sh";
+    const std::vector<Case> cases = {
+        {"a hook's script", hook, "hooks/check.sh", "../skills/lint/run.sh", {Names{"hooks/check.sh"}, lint}},
+        {"a hook's script, with its whole path", hook, "hooks/check.sh", "@/skills/lint/run.sh", {Names{"hooks/check.sh"}, lint}},
+        {"hooks.json", "", "hooks.json", "skills/lint/hooks.json", {lint}},
+        {"hooks.json, with its whole path", "", "hooks.json", "@/skills/lint/hooks.json", {lint}},
+        {"the folder for hooks", hook, "hooks", "skills/lint/hooks", {Names{"hooks/check.sh"}, lint}},
+        {"a file of another skill", "sh .proteus/skills/deploy/run.sh", "skills/deploy/lib.sh", "../lint/lib.sh", {Names{"skills/deploy/lib.sh"}, deploy, lint}},
+        {"a text that a hook reads", "cat .proteus/notes.md", "notes.md", "skills/lint/SKILL.md", {Names{"notes.md"}, lint}},
+        {"a text that nobody reads", "echo ok", "notes.md", "skills/lint/SKILL.md", {}},
+        {"a file elsewhere", hook, "hooks/check.sh", "../../outside.sh", {Names{"hooks/check.sh"}}},
+    };
+    const auto put = [](const std::string& path, const std::string& text) {
+        (void)proteus::ensure_dir_recursive(path.substr(0, path.rfind('/')));
+        write_file_str(path, text);
+    };
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const Case& c = cases[i];
+        const std::string dir = base + "/" + std::to_string(i) + "/.proteus";
+        for (const Names& skill : {lint, deploy}) {
+            for (const auto& rel : skill) put(dir + "/" + rel, rel.ends_with(".json") ? "{}" : "x");
+        }
+        put(base + "/" + std::to_string(i) + "/outside.sh", "x");
+        if (!c.command.empty()) put(dir + "/hooks.json", R"({"hooks":{"SessionStart":[{"command":")" + c.command + R"("}]}})");
+        const std::string link = dir + "/" + c.link;
+        (void)proteus::ensure_dir_recursive(link.substr(0, link.rfind('/')));
+        CHECK_CASE(make_symlink(c.target[0] == '@' ? dir + c.target.substr(1) : c.target, link), c.what);
+
+        Names expected = {"hooks.json"};
+        for (const auto& more : c.more) expected.insert(more.begin(), more.end());
+        Names counted;
+        std::string list;
+        for (const auto& [rel, _] : proteus::read_project_folder(dir).hashes) {
+            counted.insert(rel);
+            list += " " + rel;
+        }
+        CHECK_CASE(counted == expected, c.what + " counts" + list);
+    }
+
+    // So Proteus asks again when another file of the skill has changed.
+    const std::string dir = base + "/0/.proteus";
+    std::vector<std::string> changes;
+    const auto start = [&] {
+        changes.clear();
+        proteus::OverlayFS overlay("", base + "/user", dir);
+        overlay.withhold_project();
+        proteus::ProjectTrustOptions options;
+        options.ask = [&](const proteus::ProjectQuestion& question) {
+            changes = question.changes;
+            return proteus::ProjectAnswer::Trust;
+        };
+        return proteus::apply_project_trust(overlay, options).status;
+    };
+    EXPECT_EQ(start(), std::string("trusted"));
+    write_file_str(dir + "/skills/lint/lib.sh", "y");
+    EXPECT_EQ(start(), std::string("trusted"));
+    EXPECT_TRUE(changes.size() == 1 && has(changes[0], "skills/lint/lib.sh"));
 }
 
 }  // namespace
