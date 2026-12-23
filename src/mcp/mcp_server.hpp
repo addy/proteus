@@ -88,7 +88,8 @@ private:
     ToolExecutionResult dispatch_tool(const std::string& name,
                                       const std::string& args_json,
                                       const std::string& parent_call_id,
-                                      ClientCall& request);
+                                      ClientCall& request,
+                                      const std::function<bool()>& script_is_over = nullptr);
 
     McpServerOptions opts_;
     const OverlayFS* overlay_ = nullptr;

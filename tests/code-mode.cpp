@@ -878,6 +878,52 @@ TEST(session_query_follows_the_rules_for_searching) {
             json_quote(query("SELECT path AS found FROM repo_files")) + "}}}");
         CHECK_CASE(has(answer, offers_glob ? "code.py" : "This server doesn't offer `glob`."), answer);
     }
+
+    // So do rules for single files.
+    EXPECT_TRUE(proteus::ensure_dir_recursive(rig.ws + "/private").ok());
+    write_file_str(rig.ws + "/private/plan.py", "def hidden():\n    return 2\n");
+    write_file_str(rig.ws + "/.env", "KEY=1\n");
+    proteus::PermissionEngine perms;
+    perms.load_defaults(rig.ws);
+    perms.set_mode(proteus::ApprovalMode::Yolo);
+    perms.set_non_interactive(true);
+    proteus::apply_mcp_server_baseline_rules(perms, rig.ws, proteus::ApprovalMode::Yolo);
+    perms.add_rule({PermissionEffect::Deny, "read", "private/**", "config"});
+    perms.add_rule({PermissionEffect::Deny, "glob", "private/**", "config"});
+    proteus::McpServerOptions options;
+    options.workspace_dir = rig.ws;
+    proteus::McpServer server(options, &rig.overlay, &rig.http, &perms, &rig.store);
+    for (const char* what : {"SELECT path AS found FROM repo_files", "SELECT signature AS found FROM repo_symbols"}) {
+        const std::string answer = server.handle_message_json(
+            R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":)" +
+            json_quote(query(what)) + "}}}");
+        CHECK_CASE(has(answer, has(what, "repo_files") ? "code.py" : "find_me") && !has(answer, "plan.py") && !has(answer, "hidden") && !has(answer, ".env"), answer);
+    }
+}
+
+// Then its calls end, too, as they do in a session.
+TEST(a_script_of_a_client_ends_on_time) {
+    AgentRig rig("proteus_client_script", kNoServer);
+    proteus::HookEngine hooks;
+    EXPECT_TRUE(hooks.load_js_plugin_source("slow", "export default (agent) => agent.registerTool({name: 'slow', description: 'Never ends', execute: () => { while (true) {} }});").ok());
+    rig.perms.set_yolo(true);
+    proteus::McpServerOptions options;
+    options.workspace_dir = rig.ws;
+    options.enable_shell = true;
+    options.expose_tools = {"code_exec", "shell", "slow"};
+    options.shell = proteus::process_is_windows_host() ? "cmd" : "/bin/sh";
+    proteus::McpServer server(options, &rig.overlay, &rig.http, &rig.perms, &rig.store, &hooks);
+    const std::string command = shell_command(proteus::process_is_windows_host() ? "cmd" : "sh", {"--beat", rig.ws + "/beats"});
+    for (const std::string& call : {std::string("tools.slow({})"), "tools.shell({command: " + json_quote(command) + "})", std::string("tools.code_exec({code: 'await tools.slow({})'})")}) {
+        const int64_t began = proteus::unix_now_ms();
+        const std::string answer = server.handle_message_json(
+            R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_exec","arguments":{"timeout_ms":1000,"code":)" + json_quote("await " + call + ";") + "}}}");
+        const int64_t took = proteus::unix_now_ms() - began;
+        CHECK_CASE(has(answer, "timed out after 1000 ms") && took < 10000, call + ": " + answer + ", after " + std::to_string(took) + " ms");
+    }
+    const size_t beats = read_file_str(rig.ws + "/beats").size();
+    usleep(400000);
+    CHECK_CASE(read_file_str(rig.ws + "/beats").size() == beats, "the command goes on");
 }
 
 // In auto mode, the tools of a project run without a question of their own. So the user must have trusted these files.
