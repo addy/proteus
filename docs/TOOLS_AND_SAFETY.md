@@ -123,7 +123,7 @@ Select a mode via `--mode <auto|ask|yolo>`, `--yolo`, or `/mode`:
 
 ### Safety Controls
 
-- **Rule evaluation order:** `deny` → `allow` → `ask` (TUI inline dock; fail-closed in headless mode unless pre-approved or `--yolo`). A question can be answered *once*, *for this session*, *always in this project*, or *no* (with optional feedback text to the model, which reads `Denied by user: <text>`).
+- **Rule evaluation order:** `deny` → `allow` → `ask` (TUI inline dock; fail-closed in headless mode unless pre-approved or `--yolo`). A question can be answered *once*, *for this session*, *always in this project*, or *no* (with optional feedback text to the model, which reads `Denied by user: <text>`). A hook of your own can [approve a call](MCP_AND_HOOKS.md#what-hooks-get-and-answer), too. Then nobody asks, unless an `ask` rule or a secret file is the reason for the question.
 - **Refused calls in `--print`, `watch` and `--chat`:** For every refused call, stderr has a line with the tool and the reason, also if a `code_exec` script or a subagent made it. `watch` never asks, and `--print` and `--chat` ask only if stdin is a terminal. Otherwise, a call that needs an answer is refused:
 
   ```

@@ -1276,6 +1276,7 @@ int cmd_serve_mcp(int argc, char** argv) {
     proteus::HookEngine hooks;
     hooks.set_report_callback([](const std::string& text) { std::fprintf(stderr, "proteus: %s\n", text.c_str()); });
     hooks.set_shell(shell);
+    hooks.set_project_dir(workspace);
     std::vector<std::string> hook_warns;
     for (const auto& hpath : hooks_config_paths) {
         if (auto st = hooks.load_hooks_json_explicit(hpath, &hook_warns); !st.ok()) {
@@ -2264,6 +2265,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     acfg.default_shell_timeout_ms = cfg.shell_timeout_ms;
     acfg.shell = tool_shell.spec;
     hooks.set_shell(shell);
+    hooks.set_project_dir(workspace);
     acfg.enable_meter = cfg.enable_meter;
     acfg.finish_gate = cfg.finish_gate;
     acfg.verify_script_path = cfg.verify_script_path;

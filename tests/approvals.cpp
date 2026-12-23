@@ -2007,8 +2007,9 @@ TEST(approvals_delete_guard) {
         return d.allowed ? std::string() : d.reason;
     };
     EXPECT_TRUE(refusal("rm -rf ~/").starts_with("Refused in every mode: this would delete the home folder"));
-    const std::string hook = "Sure?";
-    EXPECT_TRUE(!perms.check(r, &hook).allowed);
+    for (const auto& hook : {proteus::HookVerdict{.question = "Sure?"}, proteus::HookVerdict{.allows = true}}) {
+        EXPECT_TRUE(!perms.check(r, &hook).allowed);
+    }
     EXPECT_TRUE(refusal("cd missing; rm -rf *").find("Write `cd missing && ...`") != std::string::npos);
     EXPECT_TRUE(refusal("rm -rf \"$PT_NONE\"/*").find("$PT_NONE has no value") != std::string::npos);
     EXPECT_TRUE(!refusal("rm -rf * >$PT_NONE").empty());

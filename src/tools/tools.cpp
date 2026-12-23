@@ -282,6 +282,88 @@ static bool json_get_bool(yyjson_val* obj, const char* key, bool def = false) {
     return def;
 }
 
+// A parameter that tools also take under other names. The documented name comes first.
+struct ToolParameter {
+    std::vector<std::string> tools;
+    enum class Kind { Text, Flag, Number, Any } kind;
+    std::vector<const char*> names;
+};
+
+static const std::vector<ToolParameter>& tool_parameters() {
+    using enum ToolParameter::Kind;
+    static const std::vector<ToolParameter> all{
+        {{"read", "write", "edit", "glob", "grep"}, Text, {"path", "file_path", "filePath", "filename", "file", "absolute_path"}},
+        {{"read"}, Number, {"offset", "start_line", "line"}},
+        {{"read"}, Number, {"limit", "lines", "max_lines"}},
+        {{"write"}, Text, {"content", "contents", "text", "data"}},
+        {{"edit"}, Text, {"target", "old_string", "oldText", "old_str", "old"}},
+        {{"edit"}, Text, {"replacement", "new_string", "newText", "new_str", "new"}},
+        {{"grep"}, Text, {"glob", "include"}},
+        {{"grep"}, Flag, {"ignore_case", "-i"}},
+        {{"grep"}, Number, {"context", "-C"}},
+        {{"grep"}, Number, {"max_results", "head_limit"}},
+        {{"shell"}, Text, {"command", "cmd", "script"}},
+        {{"shell"}, Any, {"timeout_ms", "timeout_msec"}},
+        {{"shell"}, Any, {"timeout", "timeout_seconds", "timeout_sec"}},
+        {{"watch"}, Text, {"target", "task_id", "path", "id"}},
+        {{"watch"}, Text, {"pattern", "glob"}},
+        {{"bg_inspect", "bg_wait", "bg_cancel"}, Text, {"id", "task_id"}},
+    };
+    return all;
+}
+
+// Copies the arguments of a call, or one of the "edits" in them.
+static yyjson_mut_val* with_usual_names(yyjson_mut_doc* doc, yyjson_val* object, const std::string& tool, bool& changed) {
+    std::map<std::string, std::string> usual;  // "" for a name that the tool doesn't look at
+    for (const ToolParameter& p : tool_parameters()) {
+        if (std::find(p.tools.begin(), p.tools.end(), tool) == p.tools.end()) continue;
+        const auto counts = [&](const char* name) {
+            yyjson_val* value = yyjson_obj_get(object, name);
+            double number = 0;
+            switch (p.kind) {
+                case ToolParameter::Kind::Text: return yyjson_is_str(value);
+                case ToolParameter::Kind::Flag: return yyjson_is_bool(value);
+                case ToolParameter::Kind::Number: return json_parse_number(value, number);
+                case ToolParameter::Kind::Any: return value != nullptr && !yyjson_is_null(value);
+            }
+            return false;
+        };
+        const auto used = std::find_if(p.names.begin(), p.names.end(), counts);
+        if (used == p.names.end()) continue;
+        for (const char* name : p.names) usual[name] = name == *used ? p.names[0] : "";
+    }
+
+    yyjson_mut_val* out = yyjson_mut_obj(doc);
+    std::set<std::string> seen;
+    size_t i = 0, n = 0;
+    yyjson_val* key = nullptr;
+    yyjson_val* value = nullptr;
+    yyjson_obj_foreach(object, i, n, key, value) {
+        const std::string name(yyjson_get_str(key), yyjson_get_len(key));
+        const auto known = usual.find(name);
+        const std::string& shown = known == usual.end() ? name : known->second;
+        // A name can be there twice, too. Then the tool takes the first one, and other programs the last one.
+        if ((shown.empty() && !name.empty()) || !seen.insert(shown).second) {
+            changed = true;
+            continue;
+        }
+        changed |= shown != name;
+        yyjson_mut_val* copy = nullptr;
+        if (tool == "edit" && name == "edits" && yyjson_is_arr(value)) {
+            copy = yyjson_mut_arr(doc);
+            size_t j = 0, m = 0;
+            yyjson_val* one = nullptr;
+            yyjson_arr_foreach(value, j, m, one) {
+                yyjson_mut_arr_append(copy, yyjson_is_obj(one) ? with_usual_names(doc, one, tool, changed) : yyjson_val_mut_copy(doc, one));
+            }
+        } else {
+            copy = yyjson_val_mut_copy(doc, value);
+        }
+        yyjson_mut_obj_add(out, yyjson_mut_strncpy(doc, shown.data(), shown.size()), copy);
+    }
+    return out;
+}
+
 static std::string format_elapsed_suffix(int64_t elapsed_ms) {
     if (elapsed_ms < 10000) return "";
     char buf[64];
@@ -435,6 +517,30 @@ static Result<PreparedShell> prepare_shell(const std::string& command,
 }
 
 }  // namespace
+
+std::string usual_tool_args(const std::string& tool_name, const std::string& args_json) {
+    yyjson_doc* args = yyjson_read(args_json.data(), args_json.size(), 0);
+    if (!yyjson_is_obj(yyjson_doc_get_root(args))) {
+        yyjson_doc_free(args);
+        return args_json;
+    }
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    bool changed = false;
+    yyjson_mut_doc_set_root(doc, with_usual_names(doc, yyjson_doc_get_root(args), tool_name, changed));
+    // Of grep's two parameters for this, one is a word.
+    if (yyjson_val* mode = yyjson_obj_get(yyjson_doc_get_root(args), "output_mode"); tool_name == "grep" && yyjson_is_str(mode)) {
+        yyjson_mut_val* root = yyjson_mut_doc_get_root(doc);
+        if (!yyjson_mut_is_bool(yyjson_mut_obj_get(root, "files_only"))) {
+            yyjson_mut_obj_put(root, yyjson_mut_str(doc, "files_only"), yyjson_mut_bool(doc, yyjson_equals_str(mode, "files_with_matches")));
+        }
+        (void)yyjson_mut_obj_remove_str(root, "output_mode");
+        changed = true;
+    }
+    const std::string out = changed ? serialize_mut(doc) : args_json;
+    yyjson_mut_doc_free(doc);
+    yyjson_doc_free(args);
+    return out;
+}
 
 // What a command prints. Up to 16 MB stay in memory. More goes to a file as it is, while only its
 // beginning and its end stay here.
@@ -2180,7 +2286,7 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
         }
         // Nobody asks about a command that the user has typed. What is denied stays denied.
         const bool no_question = rt.typed_by_user && rt.permissions->evaluate(preq) != PermissionEffect::Deny;
-        auto dec = no_question ? PermissionDecision{true, "allow_once", ""} : rt.permissions->check(preq, rt.hook_question);
+        auto dec = no_question ? PermissionDecision{true, "allow_once", ""} : rt.permissions->check(preq, rt.hook_verdict);
         decision_label = dec.decision_label;
         if (!dec.allowed) {
             ToolExecutionResult denied{"Permission denied: " + dec.reason, true, "",

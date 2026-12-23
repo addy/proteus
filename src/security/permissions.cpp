@@ -999,10 +999,11 @@ ApprovalResult PermissionEngine::read_cli_answer(TerminalQuestion& terminal) {
     return ApprovalResult{UserApproval::Deny, ""};
 }
 
-PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const std::string* hook_question) {
+PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const HookVerdict* hook) {
     PermissionRequest req = complete(asked);
-    bool is_locked_ask = false;
-    PermissionEffect eff = evaluate_with_meta(req, &is_locked_ask);
+    const std::string* const hook_question = hook && !hook->allows ? &hook->question : nullptr;
+    bool is_locked_ask = false, a_rule_asks = false;
+    PermissionEffect eff = evaluate_with_meta(req, &is_locked_ask, &a_rule_asks);
     if (eff == PermissionEffect::Deny) {
         if (std::string why = req.tool_name == "shell" ? deletes_too_much(req) : ""; !why.empty()) {
             return PermissionDecision{false, "deny", "Refused in every mode: " + why};
@@ -1035,6 +1036,7 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const
             return PermissionDecision{true, "allow_auto_ro", ""};
         }
     }
+    if (hook && hook->allows && !a_rule_asks) return PermissionDecision{true, "allow_hook", ""};
 
     const std::string rule = req.tool_name == "shell" ? named_file_with_rule(req) : "";
     if (non_interactive_ && !ask_cb_) {

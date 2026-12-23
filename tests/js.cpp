@@ -1643,14 +1643,14 @@ TEST(code_mode_promoted_tools) {
         ni_auto.load_defaults(ws);
         ni_auto.set_mode(proteus::ApprovalMode::Auto);
         ni_auto.set_non_interactive(true);
-        const std::string hook_question = "Sure?";
-        EXPECT_TRUE(!ni_auto.check({"tool:promote", "session:x", "", ""}, &hook_question).allowed);
+        const proteus::HookVerdict hook{.question = "Sure?"};
+        EXPECT_TRUE(!ni_auto.check({"tool:promote", "session:x", "", ""}, &hook).allowed);
         bool saw_cb = false;
         ni_auto.set_ask_callback([&](const proteus::PermissionRequest&) {
             saw_cb = true;
             return proteus::ApprovalResult{proteus::UserApproval::AllowOnce, ""};
         });
-        EXPECT_TRUE(ni_auto.check({"tool:promote", "session:x", "", ""}, &hook_question).allowed);
+        EXPECT_TRUE(ni_auto.check({"tool:promote", "session:x", "", ""}, &hook).allowed);
         EXPECT_TRUE(saw_cb);
         ni_auto.set_ask_callback(nullptr);
 

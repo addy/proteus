@@ -180,6 +180,7 @@ LIB_SRCS    := \
 	src/js/script_engine.cpp \
 	src/js/web_api.cpp \
 	src/js/promoted_tools.cpp \
+	src/hooks/claude_code.cpp \
 	src/hooks/hooks.cpp \
 	src/hooks/zero_ape.cpp \
 	src/js/tool_search.cpp \

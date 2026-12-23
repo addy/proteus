@@ -106,8 +106,14 @@ inline constexpr std::string_view kNobodyToAsk = "Tool requires interactive appr
 
 struct PermissionDecision {
     bool allowed = false;
-    std::string decision_label;  // "allow", "allow_once", "allow_session", "allow_always", "yolo", "deny"
+    std::string decision_label;  // "allow", "allow_once", "allow_session", "allow_always", "allow_hook", "yolo", "deny"
     std::string reason;
+};
+
+// What hooks say about a call before the permission check.
+struct HookVerdict {
+    bool allows = false;     // a hook of the user approves it. If not, a hook wants the user to be asked
+    std::string question{};  // why
 };
 
 // Glob matching supporting *, **, and ? (path-separator aware for single *).
@@ -276,9 +282,10 @@ public:
     bool may_show(const std::string& path, const std::string& workspace = "") const;
 
     // Full check including yolo, interactive prompt (if Ask), and persistent/session rule recording.
-    // `hook_question` is set when a hook wants a confirmation: then the user is asked even if a rule
-    // allows the call, and that one answer settles both. Deny rules still come first.
-    PermissionDecision check(const PermissionRequest& req, const std::string* hook_question = nullptr);
+    // If a hook wants a confirmation, the user is asked even if a rule allows the call, and that one answer
+    // settles both. If a hook approves the call, there is no question, unless a rule asks or the call is about
+    // a secret file. Deny rules always come first.
+    PermissionDecision check(const PermissionRequest& req, const HookVerdict* hook = nullptr);
 
     // What an answer "for this session" to this request does.
     void approve_for_session(const PermissionRequest& req);

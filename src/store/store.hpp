@@ -60,7 +60,7 @@ struct ToolAuditRecord {
     std::string parent_call_id;
     std::string tool_name;
     std::string args_json;
-    std::string decision;  // "allow", "allow_once", "allow_session", "allow_always", "deny", "yolo"
+    std::string decision;  // "allow", "allow_once", "allow_session", "allow_always", "allow_hook", "deny", "yolo"
     int64_t duration_ms = 0;
     std::string result_summary;
     bool is_error = false;

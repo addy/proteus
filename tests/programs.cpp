@@ -541,7 +541,8 @@ TEST(hooks_that_exit_with_2_block) {
 
 TEST(hooks_have_to_end_within_their_time_limit) {
     const std::string payload = "{\"tool_name\":\"" + std::string(200000, 'x') + "\"}";  // more than a pipe holds
-    const std::string all = "read " + std::to_string(payload.size()) + " bytes";
+    const std::string input = proteus::add_hook_facts(payload, {{"hook_event_name", "PreToolUse"}});
+    const std::string all = "read " + std::to_string(input.size()) + " bytes";
     struct Case { const char* mode; int limit_ms; bool fail_closed; proteus::HookAction action; std::string reason; };
     using enum proteus::HookAction;
     for (const Case& c : {Case{"never", 700, true, Deny, "timed out"}, Case{"never", 700, false, Continue, ""},

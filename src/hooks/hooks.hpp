@@ -36,7 +36,24 @@ enum class HookEvent {
 constexpr HookEvent kLastHookEvent = HookEvent::BackgroundEvent;
 
 const char* hook_event_name(HookEvent ev);
-Result<HookEvent> parse_hook_event(std::string_view name);
+
+// Some names stand for a part of an event.
+enum class HookMoment {
+    Always,
+    AfterSuccess,  // of a tool
+    AfterFailure,
+    MainAgent,
+    Subagent,
+};
+
+struct HookEventName {
+    HookEvent event = HookEvent::PreToolUse;
+    HookMoment moment = HookMoment::Always;
+};
+
+// What the name of an event stands for: one of the names above, or Claude Code's name for it, such as "Stop" for TurnEnd.
+// In Claude Code's format, every name means what it means there.
+std::optional<HookEventName> find_hook_event(std::string_view name, bool claude_code = false);
 std::vector<std::string> hook_event_names();
 
 enum class HookAction {
@@ -48,11 +65,13 @@ enum class HookAction {
 
 struct HookOutcome {
     HookAction action = HookAction::Continue;
-    std::string reason;
-    std::optional<std::string> updated_input;
-    std::optional<std::string> updated_output;
-    std::string extra_context;
-    bool cut_off = false;  // a hook was stopped, so nobody knows what it would have done
+    std::string reason{};
+    std::optional<std::string> updated_input{};
+    std::optional<std::string> updated_output{};
+    std::string extra_context{};
+    std::string instructions{};         // for the summary, from PreCompact hooks in Claude Code's format
+    std::optional<std::string> stop{};  // the turn has to end, and why
+    bool cut_off = false;               // a hook was stopped, so nobody knows what it would have done
 };
 
 enum class HookExecMode {
@@ -63,12 +82,20 @@ enum class HookExecMode {
 
 struct ShellHookSpec {
     HookEvent event = HookEvent::PreToolUse;
+    std::string event_name;         // as hooks.json has it, which can be Claude Code's name
+    HookMoment moment = HookMoment::Always;
     std::string matcher;            // pipe-separated globs e.g. "shell|mcp:pleroma:*"
     std::string command;
     std::vector<std::string> args;  // optional explicit argv (implies Direct exec unless Shell forced)
     HookExecMode exec_mode = HookExecMode::Auto;
     int timeout_ms = 10000;
     bool fail_closed = false;
+    // It has Claude Code's format, so it runs by the rules of claude_code.hpp. The next four are only for these.
+    bool claude_code = false;
+    std::string condition;          // "if": "Bash(git push *)"
+    std::string shell;              // "bash" or "powershell"
+    bool in_background = false;     // "async"
+    bool may_fail = false;          // "onFailure": "continue"
     Layer layer = Layer::Project;
     std::string place;    // for messages: "/home/me/.proteus/hooks.json, line 5, column 7"
     std::string problem;  // why it can't run, if it can't. With fail_closed, it is here to refuse everything
@@ -99,8 +126,10 @@ struct LoadedPluginInfo {
 // A function that a plugin has registered with agent.on().
 struct PluginHandler {
     std::string plugin;
-    HookEvent event = HookEvent::PreToolUse;
+    std::string event_name;  // as the plugin has written it
+    HookEventName event{};
     bool fail_closed = false;
+    Layer layer = Layer::Project;
 };
 
 // What plugins and hooks.json files have registered. A plugin can run for a while, and the TUI draws meanwhile. So this has
@@ -151,6 +180,8 @@ public:
     // Programmatic registration (useful for tests or explicit CLI flags).
     void set_shell(std::string shell) { shell_ = std::move(shell); }
     const std::string& shell() const { return shell_; }
+    // The folder where the session has started, for hooks that were written for Claude Code.
+    void set_project_dir(std::string dir) { project_dir_ = std::move(dir); }
     Status load_js_plugin_source(const std::string& plugin_name,
                                  const std::string& source_code,
                                  const std::string& display_path = "<inline>",
@@ -168,6 +199,9 @@ public:
     // made of the input. Short-circuits immediately on Deny. A hook that fails refuses what it was asked about if it has
     // "failClosed", or if it has answered something that can't be read and that may have been a refusal or a change.
     // A plugin that `should_cancel` has ended may not have decided yet, so what it was asked about must not happen then.
+    //
+    // The answer is only Allow if a hook of the user wants that and has seen the input as it is now. It is about the
+    // question that would come, and not about rules that deny.
     HookOutcome fire(HookEvent ev,
                      const std::string& payload_json,
                      const std::string& match_subject = "",
@@ -205,8 +239,8 @@ private:
     Result<std::string> materialize_zip_hook(const std::string& zip_path) const;
     HookRun run_shell_hook(const ShellHookSpec& spec, const std::string& payload_json) const;
     // Reports what has gone wrong, and decides what follows from it. `hook` is the hook for messages, and `id` tells it
-    // from all others.
-    HookOutcome outcome_of(HookRun run, HookEvent ev, const std::string& hook, const std::string& id, bool fail_closed) const;
+    // from all others. `strict` says why it refuses when it fails, or is empty if it doesn't.
+    HookOutcome outcome_of(HookRun run, HookEvent ev, const std::string& hook, const std::string& id, const std::string& strict) const;
 
     McpManager* mcp_ = nullptr;
     std::mutex mu_;  // the plugins' runtime, for as long as one of them runs
@@ -218,11 +252,21 @@ private:
     mutable std::string materialized_dir_;
     mutable std::map<std::string, std::string> materialized_hooks_;
     std::string shell_;
+    std::string project_dir_;
 
     mutable std::mutex report_mu_;
     std::function<void(const std::string&)> tell_;
     mutable std::vector<std::string> untold_;
     mutable std::set<std::string> reported_;  // hooks that have failed in this session
 };
+
+// Adds facts to the input for an event, which is a JSON object. Those without a value are left out.
+std::string add_hook_facts(const std::string& payload, const std::vector<std::pair<std::string, std::string>>& facts);
+
+// What the permission check has to know about the PreToolUse hooks of a call, if anything.
+std::optional<HookVerdict> verdict_of(const HookOutcome& before);
+
+// What the model gets for a call when its PreToolUse and PostToolUse hooks have run.
+std::string output_after_hooks(std::string output, const HookOutcome& before, const HookOutcome& after);
 
 }  // namespace proteus

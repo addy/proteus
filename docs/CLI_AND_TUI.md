@@ -332,17 +332,18 @@ After other errors of the provider's server (`500`, `502`, `504`, or `520` to `5
 
 ### Incomplete Answers
 
-An answer is incomplete if the connection was lost before the provider ended it, or if the model reached its output limit or the turn limit. `--print` then exits with `1`: the partial text is on stdout and the reason on stderr. With `--output-format jsonl`, a line of its own says so, and the last line has the same `reason`:
+An answer is incomplete if the connection was lost before the provider ended it, if the model reached its output limit or the turn limit, or if a hook ended the turn. `--print` then exits with `1`: the partial text is on stdout and the reason on stderr. With `--output-format jsonl`, a line of its own says so, and the last line has the same `reason`:
 
 ```json
 {"type":"incomplete","reason":"output_limit","message":"The answer was cut off at the output limit. Ask to continue, or raise the limit with --max-tokens."}
 ```
 
-`reason` is `connection_lost`, `output_limit`, `turn_limit` or `refused` (see below). `proteus watch` counts such a turn as an error (`"status":"incomplete"` in jsonl output), and the TUI shows a notice.
+`reason` is `connection_lost`, `output_limit`, `turn_limit`, `stopped_by_hook` or `refused` (see below). `proteus watch` counts such a turn as an error (`"status":"incomplete"` in jsonl output), and the TUI shows a notice.
 
 - **Lost connection:** Proteus tries again as long as nothing was shown yet. After that it keeps the partial text in the session, marked as cut off, so you can ask to continue. Tool calls in such a reply don't run. The same goes for a reply that you interrupt with `Esc`: the model knows what you have already read.
 - **Output limit:** You can ask to continue, or raise the limit with `--max-tokens`. If the limit cut off a tool call, the call doesn't run. Proteus warns you and tells the model to split the work, and ends the turn with an error after three such replies in a row.
 - **Turn limit (`--max-turns`):** If the model wants to go on after its last turn, Proteus asks it once more, without tools, for a report: what it has done and what is still open. That answer counts as incomplete. One that comes within the limit is complete. Ask to continue: the next prompt has all of its turns again. A subagent has at most 100 turns, and its report is marked in the same way for the agent that started it.
+- **Stopped by a hook:** A `PreToolUse` or `PostToolUse` hook can [end the turn](MCP_AND_HOOKS.md#what-hooks-get-and-answer). What the tools have done stays in the session, and calls that hadn't started yet don't run. The next prompt goes on from there.
 
 ### Refusals
 
@@ -485,7 +486,7 @@ Inside the forms of MCP servers, `Tab`/`↓` and `Shift+Tab`/`↑` move between 
 | `/every <interval> <prompt>` | Auto-run prompt on recurring interval (`30s`, `5m`, `1h`) |
 | `/triggers [pause\|resume\|clear]` | List, pause, resume, or clear autonomous watcher triggers (`Esc` also pauses) |
 | `/steps` | Toggle or clear the above-the-prompt live step checklist |
-| `/compact [focus]` | Make room: the model summarizes all but the last messages and goes on with the summary (fires `PreCompact` hooks). You see how much it saved. `Esc` cancels it. If it fails or is cancelled, the conversation stays as it was |
+| `/compact [focus]` | Make room: the model summarizes all but the last messages and goes on with the summary (fires `PreCompact` hooks, which can also refuse it). You see how much it saved. `Esc` cancels it. If it fails or is cancelled, the conversation stays as it was |
 | `/verify` | Run discovered `verify.ts`/`verify.js` pipeline on demand without spending an LLM turn |
 | `/dry-run [on\|off\|diff\|apply\|discard\|save <path>]` | Toggle dry-run overlay mode, inspect staged unified diffs in an inline review dock (`review` aliases `diff`), atomically apply (with `FileStamp` drift check), save a `.patch` file inside the workspace, or discard |
 | `/sessions` | Choose a [saved session](#saved-sessions) to go on with |
