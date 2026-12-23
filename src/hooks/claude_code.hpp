@@ -3,6 +3,7 @@
 #include "core/result.hpp"
 
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,10 @@ struct ShellHookSpec;
 // What Claude Code calls a tool, the best name first. `tool` is the name for hooks, such as "shell" or
 // "mcp:github:create_issue", and `shell` the kind of the shell for commands.
 std::vector<std::string> claude_code_tool_names(const std::string& tool, const std::string& shell);
+
+// What is wrong if the "matcher" or the "if" of a hook for tools fits none of `tools`, or "". `tools` has the names of all
+// tools but those of MCP servers and promoted ones, which aren't known when Proteus starts.
+std::string matcher_mistake(const ShellHookSpec& hook, const std::set<std::string>& tools);
 
 // Whether Proteus can read the rule in "if", such as "Bash(git push *)".
 bool is_hook_condition(const std::string& rule);

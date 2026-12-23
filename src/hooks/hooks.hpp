@@ -7,11 +7,13 @@
 
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 struct JSRuntime;
@@ -268,6 +270,13 @@ private:
     mutable std::map<std::string, std::string> materialized_hooks_;
     std::string shell_;
     std::string project_dir_;
+
+    // Hooks in the background that couldn't start. They can end after this engine does.
+    struct Background {
+        std::mutex mu;
+        std::vector<std::pair<ShellHookSpec, std::string>> hooks;  // and what went wrong
+    };
+    const std::shared_ptr<Background> background_ = std::make_shared<Background>();
 
     mutable std::mutex report_mu_;
     std::function<void(const std::string&)> tell_;

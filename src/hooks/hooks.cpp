@@ -8,6 +8,7 @@
 #include "core/thread_stack.hpp"
 #include "core/utf8.hpp"
 #include "hooks/claude_code.hpp"
+#include "js/code_mode.hpp"
 
 #include "js/js_memory.hpp"
 #include "js/script_clock.hpp"
@@ -1007,9 +1008,8 @@ Status HookEngine::load_js_plugin_source(const std::string& plugin_name,
         "globalThis.__proteus_default = undefined;\n"
         "(() => {\n",
         "\n})();\n"
-        "if (typeof globalThis.__proteus_default === 'function') {\n"
-        "  globalThis.__proteus_default(globalThis.__proteus_create_agent(" + json_quoted(plugin_name) + "));\n"
-        "}\n",
+        "typeof globalThis.__proteus_default !== 'function' ? undefined : (async (start) => { await start; return ''; })("
+        "globalThis.__proteus_default(globalThis.__proteus_create_agent(" + json_quoted(plugin_name) + ")));\n",
         "globalThis.__proteus_default"};
     JSValue v = eval_script(plugins->ctx, source_code, frame, display_path.c_str());
     resume_garbage_collection(plugins->rt);
@@ -1018,7 +1018,12 @@ Status HookEngine::load_js_plugin_source(const std::string& plugin_name,
         JS_FreeValue(plugins->ctx, v);
         return Status::Err("Plugin '" + plugin_name + "' load error: " + err);
     }
+    const bool starts = !JS_IsUndefined(v);
+    const auto started = starts ? pump_and_extract_promise(plugins->rt, plugins->ctx, v) : Result<std::string>::Err("");
     JS_FreeValue(plugins->ctx, v);
+    resume_garbage_collection(plugins->rt);
+    if (!starts) return Status::Err("Plugin '" + plugin_name + "' does nothing, because it has no function as its default export: export default (agent) => { ... }");
+    if (!started.ok()) return Status::Err("Plugin '" + plugin_name + "' load error: " + started.error->message);
     std::lock_guard<std::mutex> registered_lk(registered_.mu);
     registered_.plugins.push_back({plugin_name, display_path, layer});
     return Status::Ok();
@@ -1112,6 +1117,7 @@ void hooks_read_entry(const JsonFile& file, yyjson_val* entry, const std::string
     JsonSettings from(file, entry, out.mistakes);
     if (yyjson_val* command = from.any("command"); yyjson_is_str(command)) spec.command = yyjson_get_str(command);
     else cant_run("it has no \"command\"");
+    if (spec.problem.empty() && trim(spec.command).empty()) cant_run("its \"command\" is empty");
     bool runs = true;        // at some time
     bool other_type = false;  // of Claude Code's hooks
     if (!spec.claude_code) {
@@ -1166,6 +1172,33 @@ void hooks_read_entry(const JsonFile& file, yyjson_val* entry, const std::string
     if (spec.problem.empty() || spec.fail_closed) out.hooks.push_back(std::move(spec));
 }
 
+// Whether something that isn't where hooks belong has a setting that makes them strict.
+bool hooks_say_strict(yyjson_val* value) {
+    size_t i = 0, n = 0;
+    yyjson_val* name = nullptr;
+    yyjson_val* part = nullptr;
+    yyjson_obj_foreach(value, i, n, name, part) {
+        if (yyjson_equals_str(name, "failClosed") && !yyjson_is_null(part) && !yyjson_is_false(part)) return true;
+        if (yyjson_equals_str(name, "onFailure") && !yyjson_is_null(part) && !yyjson_equals_str(part, "continue")) return true;
+        if (hooks_say_strict(part)) return true;
+    }
+    yyjson_arr_foreach(value, i, n, part) {
+        if (hooks_say_strict(part)) return true;
+    }
+    return false;
+}
+
+// Hooks that can't even be read refuse all the same if they are strict.
+void hooks_add_strict(yyjson_val* what, ShellHookSpec spec, const std::string& place, const std::string& problem, HooksFile& out) {
+    if (!hooks_say_strict(what)) return;
+    spec.claude_code = yyjson_obj_get(what, "hooks") != nullptr;
+    if (const char* matcher = yyjson_get_str(yyjson_obj_get(what, "matcher"))) spec.matcher = matcher;
+    spec.place = place;
+    spec.problem = problem;
+    spec.fail_closed = true;
+    out.hooks.push_back(std::move(spec));
+}
+
 // Reads some hooks in the format of Claude Code: {"matcher": "Bash", "hooks": [{"type": "command", "command": "guard.sh"}]}
 void hooks_read_group(const JsonFile& file, yyjson_val* group, const std::string& which, ShellHookSpec spec, HooksFile& out) {
     spec.claude_code = true;
@@ -1175,6 +1208,7 @@ void hooks_read_group(const JsonFile& file, yyjson_val* group, const std::string
     from.check_names();
     if (!yyjson_is_arr(hooks)) {
         out.unusable.push_back(which + " has \"hooks\" that aren't a list, from [ to ], so they can't run.");
+        hooks_add_strict(group, spec, which, "can't run, because its \"hooks\" aren't a list", out);
         return;
     }
     if (TextRegex regex; !spec.matcher.empty() && spec.matcher != "*" && !regex.compile(spec.matcher, false).ok()) {
@@ -1199,8 +1233,19 @@ Result<HooksFile> parse_hooks_json(const std::string& json, const std::string& p
 
     const auto read_event = [&](yyjson_val* name, yyjson_val* entries) {
         const std::string event = yyjson_get_str(name), quoted = "\"" + event + "\"";
+        const auto spec_of = [&](yyjson_val* entry) {
+            const HookEventName meaning = *find_hook_event(event, yyjson_obj_get(entry, "hooks") != nullptr);
+            ShellHookSpec spec;
+            spec.event = meaning.event;
+            spec.moment = meaning.moment;
+            spec.event_name = event;
+            spec.layer = layer;
+            spec.file = path;
+            return spec;
+        };
         if (!yyjson_is_arr(entries)) {
             out.unusable.push_back(file.place(name) + ": " + quoted + " has to be a list, from [ to ]. Its hooks can't run.");
+            hooks_add_strict(entries, spec_of(entries), file.place(name), "can't run, because " + quoted + " isn't a list", out);
             return;
         }
         size_t i = 0, n = 0;
@@ -1212,18 +1257,11 @@ Result<HooksFile> parse_hooks_json(const std::string& json, const std::string& p
                 continue;
             }
             const bool group = yyjson_obj_get(entry, "hooks") != nullptr;
-            const HookEventName meaning = *find_hook_event(event, group);
-            ShellHookSpec spec;
-            spec.event = meaning.event;
-            spec.moment = meaning.moment;
-            spec.event_name = event;
-            spec.layer = layer;
-            spec.file = path;
-            (group ? hooks_read_group : hooks_read_entry)(file, entry, which, std::move(spec), out);
+            (group ? hooks_read_group : hooks_read_entry)(file, entry, which, spec_of(entry), out);
         }
     };
     std::vector<std::string> missing;
-    const auto read_events = [&](yyjson_val* events, const std::vector<std::string>& names) {
+    const auto read_events = [&](yyjson_val* events, const std::vector<std::string>& names, bool names_have_to_fit) {
         size_t i = 0, n = 0;
         yyjson_val* name = nullptr;
         yyjson_val* entries = nullptr;
@@ -1234,13 +1272,14 @@ Result<HooksFile> parse_hooks_json(const std::string& json, const std::string& p
                 read_event(name, entries);
             } else if (hook_event_is_missing(event)) {
                 if (yyjson_arr_size(entries) > 0) missing.push_back("\"" + event + "\"");
-            } else if (!names.empty() && !is_note(name)) {
+            } else if (!is_note(name) && event != "hooks" && (names_have_to_fit || (yyjson_is_ctn(entries) && !closest_word(event, names).empty()))) {
                 out.mistakes.push_back(file.unknown(name, "hook event", names));
             }
         }
     };
 
-    // The events are in "hooks", or at the top of the file. Next to "hooks", there can be settings of other programs.
+    // The events are in "hooks", or at the top of the file. Next to "hooks", there can be settings of other programs, so only
+    // names that are close to an event are mistakes there.
     bool has_hooks = false;
     size_t i = 0, n = 0;
     yyjson_val* name = nullptr;
@@ -1248,15 +1287,12 @@ Result<HooksFile> parse_hooks_json(const std::string& json, const std::string& p
     yyjson_obj_foreach(file.root(), i, n, name, value) {
         if (!yyjson_equals_str(name, "hooks") || yyjson_is_null(value)) continue;
         if (!yyjson_is_obj(value)) return Result<HooksFile>::Err(file.place(name) + ": \"hooks\" has to be an object, from { to }.");
-        read_events(value, hook_event_names());
+        read_events(value, hook_event_names(), true);
         has_hooks = true;
     }
-    std::vector<std::string> names;
-    if (!has_hooks) {
-        names = hook_event_names();
-        names.push_back("hooks");
-    }
-    read_events(file.root(), names);
+    std::vector<std::string> names = hook_event_names();
+    names.push_back("hooks");
+    read_events(file.root(), names, !has_hooks);
     if (!missing.empty()) {
         out.mistakes.push_back(printable_path(path) + ": Proteus has no event " + list_words(missing) + ", so the hooks for " +
                                (missing.size() == 1 ? "it" : "these") + " never run.");
@@ -1267,7 +1303,9 @@ Result<HooksFile> parse_hooks_json(const std::string& json, const std::string& p
 Status HookEngine::load_from_overlay(const OverlayFS& overlay,
                                      std::vector<std::string>* warnings_out) {
     std::string problems;
-    const auto broken = [&](const std::string& why) { problems += why + ". "; };
+    const auto broken = [&](const std::string& why) { problems += why + (why.ends_with('.') ? " " : ". "); };
+    const auto warn = [&](const std::string& what) { if (warnings_out) warnings_out->push_back(what); };
+    std::vector<std::string> not_loaded;  // files in the folders for plugins that look like one
     // Project -> User -> Zip execution order!
     for (Layer layer : {Layer::Project, Layer::User, Layer::Zip}) {
         const std::string& root = overlay.layer_root(layer);
@@ -1278,28 +1316,49 @@ Status HookEngine::load_from_overlay(const OverlayFS& overlay,
             if (!file.ok()) broken(file.error->message);
             const HooksFile found = file.value.value_or(HooksFile{});
             for (const auto& spec : found.hooks) add_shell_hook(spec);
-            for (const auto* messages : {&found.mistakes, &found.unusable}) {
-                if (warnings_out) warnings_out->insert(warnings_out->end(), messages->begin(), messages->end());
-            }
+            for (const auto* messages : {&found.mistakes, &found.unusable}) std::for_each(messages->begin(), messages->end(), warn);
         } else if (raw.error->code != kErrNoFile) {
             broken(raw.error->message);
         }
 
         // 2. Scan hooks/*.js and hooks/*.ts
-        for (const auto& fn : overlay.list_layer_files(layer, "hooks")) {
-            if (!fn.ends_with(".js") && !fn.ends_with(".ts")) continue;
+        std::string unreadable;
+        const auto names = overlay.list_layer_files(layer, "hooks", &unreadable);
+        if (!unreadable.empty()) warn(unreadable + ". The plugins in it don't load.");
+        for (const auto& fn : names) {
             std::string rel = join_path("hooks", fn);
+            if (!fn.ends_with(".js") && !fn.ends_with(".ts")) {
+                const std::string low = to_lower(fn);
+                for (const char* ending : {".js", ".ts", ".mjs", ".mts", ".cjs", ".cts"}) {
+                    if (low.ends_with(ending)) not_loaded.push_back(join_path(root, rel));
+                    else if (overlay.read_layer_file(layer, rel + "/index" + ending).ok()) not_loaded.push_back(join_path(root, rel + "/index" + ending));
+                }
+                continue;
+            }
+            if (fn.ends_with(".d.ts")) continue;  // only says which types there are
             auto raw = overlay.read_layer_file(layer, rel);
             if (!raw.ok()) {
-                if (warnings_out) warnings_out->push_back("Plugin '" + fn + "' doesn't load: " + raw.error->message);
+                warn("Plugin '" + fn + "' doesn't load: " + raw.error->message);
                 continue;
             }
             std::string pname = fn.substr(0, fn.rfind('.'));
             auto st = load_js_plugin_source(pname, *raw.value, join_path(root, rel), layer);
-            if (!st.ok() && warnings_out) {
-                warnings_out->push_back(st.error->message);
-            }
+            if (!st.ok()) warn(st.error->message);
         }
+    }
+    std::set<std::string> tools = own_tool_names();
+    for (const auto& tool : plugin_tool_specs()) tools.insert(tool.name);
+    const std::lock_guard<std::mutex> lk(registered_.mu);
+    std::string commands;
+    for (const auto& hook : registered_.shell_hooks) {
+        commands += hook.command + "\n";
+        for (const auto& arg : hook.args) commands += arg + "\n";
+        if (const std::string mistake = matcher_mistake(hook, tools); !mistake.empty()) warn(hook.place + ": " + mistake);
+    }
+    // Hooks can also run files of these kinds.
+    for (const auto& path : not_loaded) {
+        if (commands.find(path.substr(path.rfind('/') + 1)) != std::string::npos) continue;
+        warn(printable_path(path) + " isn't loaded, because plugins have to be .js or .ts files right in this folder.");
     }
     if (problems.empty()) return Status::Ok();
     return Status::Err(problems + "Proteus doesn't start without its hooks, because one of them may be there to block something.");
@@ -1353,6 +1412,10 @@ bool hook_is_only_text(const std::string& command) {
         else if (text[i] == text[0]) return i + 1 == text.size();
     }
     return false;
+}
+
+std::string hook_in_messages(const ShellHookSpec& spec) {
+    return spec.place.empty() ? "The " + spec.event_name + " hook \"" + hook_words(spec.command) + "\"" : spec.place + ": This " + spec.event_name + " hook";
 }
 
 // The text of a hook that the model gets to read.
@@ -1463,11 +1526,16 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
     };
     if (spec.in_background) {
         started.value->outlive_us();
-        std::thread([write_input, pid, program = std::move(*started.value), script = std::exchange(temp_script, "")] {
+        std::thread([write_input, pid, program = std::move(*started.value), script = std::exchange(temp_script, ""), spec, failed = background_] {
             write_input();
             int status = 0;
             while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
             if (!script.empty()) std::remove(script.c_str());
+            // What it answers comes too late. But if a shell hasn't found the program, the user has to know.
+            const int code = decode_wait_status(status);
+            if (code != 126 && code != 127) return;
+            const std::lock_guard<std::mutex> lk(failed->mu);
+            failed->hooks.emplace_back(spec, "ended with exit code " + std::to_string(code) + ", so its program " + (code == 127 ? "isn't there" : "can't be started"));
         }).detach();
         return {};
     }
@@ -1664,6 +1732,13 @@ HookOutcome HookEngine::fire(HookEvent ev,
     HookOutcome combined;
     const HookSituation now(ev, payload_json);
     const bool about_tools = ev == HookEvent::PreToolUse || ev == HookEvent::PostToolUse;
+    std::vector<std::pair<ShellHookSpec, std::string>> failed;
+    {
+        const std::lock_guard<std::mutex> lk(background_->mu);
+        failed.swap(background_->hooks);
+    }
+    for (const auto& [hook, why] : failed) (void)outcome_of(HookRun{.failure = why}, hook.event, hook_in_messages(hook), hook_in_messages(hook), "");
+
     std::string cur_payload = about_tools ? hook_with_usual_args(payload_json, now.tool) : payload_json;
     // Returns whether that settles the matter. What has happened already goes to all hooks.
     const auto add = [&](HookOutcome one, bool of_project) {
@@ -1760,7 +1835,7 @@ HookOutcome HookEngine::fire(HookEvent ev,
             input = add_hook_facts(cur_payload, {{"hook_event_name", spec.event_name}});
         }
         const std::string& event = spec.event_name;
-        const std::string hook = spec.place.empty() ? "The " + event + " hook \"" + hook_words(spec.command) + "\"" : spec.place + ": This " + event + " hook";
+        const std::string hook = hook_in_messages(spec);
         HookRun run = spec.problem.empty() ? run_shell_hook(spec, input, should_cancel) : HookRun{.failure = spec.problem};
         std::string strict = spec.fail_closed ? spec.claude_code ? "It has \"onFailure\": \"block\"" : "It has \"failClosed\"" : "";
         if (spec.claude_code) {
