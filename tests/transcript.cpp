@@ -1130,8 +1130,15 @@ TEST(the_end_of_long_work_is_announced) {
         s.draw();
         EXPECT_TRUE(send(s, "Go."));
         ++replies;
+        const int64_t start = unix_now_ms();
         s.press(ctrl("x"));
-        EXPECT_TRUE(file_exists(opened));
+        if (!file_exists(opened)) {
+            // This has happened once on a busy Windows computer. The screen says how the editor has ended.
+            std::string what = "The editor took " + std::to_string(unix_now_ms() - start) + " ms and made no folder: " + ctx.editor;
+            for (int y = 0; y < s.rows; ++y) what += "\n    " + s.row(y);
+            usleep(2'000'000);
+            CHECK_CASE(false, what + (file_exists(opened) ? "\n  The folder is there 2 s later." : "\n  The folder isn't there 2 s later either."));
+        }
         EXPECT_TRUE(wait_for(s, [&] { return s.shows("Ask Proteus"); }));
         EXPECT_EQ(told(s), "idle");
         ctx.editor.clear();
